@@ -1,0 +1,37 @@
+{
+  "telegram": {
+    "bot_token": "PUT-YOUR-BOT-TOKEN-HERE",
+    "allowed_user_ids": [123456789]
+  },
+  "defaults": {
+    "poll_interval_seconds": 8,
+    "use_idle": true,
+    "idle_timeout_seconds": 300,
+    "delete_mode": "permanent",
+    "trash_folder": "Trash",
+    "html_output_dir": "data/emails",
+    "heartbeat_interval_seconds": 300,
+    "down_alert_seconds": 180,
+    "healthcheck_url": "",
+    "secondary_scan_seconds": 900,
+    "watch_spam": true,
+    "watch_trash": true,
+    "startup_jitter_seconds": 15,
+    "home_retry_seconds": 1800,
+    "verify_ip_count": 3,
+    "direct_hosts": ["imap.web.de", "imap.gmx.net"]
+  },
+  "proxy": {
+    "enabled": false,
+    "type": "socks5",
+    "host": "",
+    "port": 1080,
+    "user": "",
+    "password": "",
+    "backups": []
+  },
+  "storage": {
+    "db_path": "data/inbox_manager.db",
+    "key_path": "secret.key"
+  }
+}

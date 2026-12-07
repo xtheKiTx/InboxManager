@@ -1,0 +1,4 @@
+aiogram>=3.4,<4
+imap-tools>=1.6
+cryptography>=42
+PySocks>=1.7

@@ -1,0 +1,3 @@
+# Web GUI only. Core bot/worker does not need this.
+# Tiny and installs instantly on Windows and Raspberry Pi.
+Flask>=3,<4
