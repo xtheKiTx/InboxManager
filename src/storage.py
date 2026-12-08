@@ -175,12 +175,33 @@ class Storage:
             "VALUES (?, ?, ?, ?, ?, ?)",
             (email, self.cipher.encrypt(password), imap_host, imap_port, delete_mode, label),
         )
+        self._clear_baselines(email)  # leftovers of an earlier, deleted incarnation
         self._conn.commit()
 
     def remove_account(self, email: str) -> bool:
         cur = self._conn.execute("DELETE FROM accounts WHERE email = ?", (email,))
+        self._clear_baselines(email)
         self._conn.commit()
         return cur.rowcount > 0
+
+    def _clear_baselines(self, email: str) -> None:
+        """Drop the UID watermarks of a mailbox (INBOX + per-folder ones). No commit."""
+        esc = email.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        self._conn.execute(
+            "DELETE FROM app_settings WHERE key = ? OR key LIKE ? ESCAPE '\\'",
+            (f"baseline_{email}", f"baseline\\_{esc}\\_%"),
+        )
+
+    def set_baseline(self, email: str, uidvalidity: int, uidnext: int, only_if_missing: bool = False) -> None:
+        """Start watching INBOX from this UID. Called right after the add-wizard's login
+        test, so mail that arrives while the worker is still spinning up is caught
+        instead of being treated as 'already there' by a later baseline."""
+        if not uidnext:
+            return
+        key = f"baseline_{email}"
+        if only_if_missing and self.get_setting(key) is not None:
+            return
+        self.set_setting(key, f"{uidvalidity}:{uidnext}")
 
     def set_enabled(self, email: str, enabled: bool) -> bool:
         cur = self._conn.execute(
@@ -728,7 +749,7 @@ class Storage:
                 "INSERT INTO keywords (account_id, pattern) VALUES (?, ?)", (acc_id, kw)
             )
         # fresh baseline -> resume from now
-        self._conn.execute("DELETE FROM app_settings WHERE key = ?", (f"baseline_{email}",))
+        self._clear_baselines(email)
         self._conn.execute("DELETE FROM archived_accounts WHERE id = ?", (int(archive_id),))
         self._conn.commit()
         return True, email
@@ -741,7 +762,7 @@ class Storage:
             return False
         email = r["email"]
         self.delete_emails_for(email)
-        self._conn.execute("DELETE FROM app_settings WHERE key = ?", (f"baseline_{email}",))
+        self._clear_baselines(email)
         self._conn.execute("DELETE FROM archived_accounts WHERE id = ?", (int(archive_id),))
         self._conn.commit()
         return True
@@ -753,9 +774,7 @@ class Storage:
         ).fetchall()
         for r in rows:
             self.delete_emails_for(r["email"])
-            self._conn.execute(
-                "DELETE FROM app_settings WHERE key = ?", (f"baseline_{r['email']}",)
-            )
+            self._clear_baselines(r["email"])
             self._conn.execute("DELETE FROM archived_accounts WHERE id = ?", (r["id"],))
         if rows:
             self._conn.commit()

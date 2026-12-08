@@ -14,7 +14,7 @@ import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from aiogram import Bot
@@ -95,6 +95,9 @@ class MailWorker:
         # (for picking "low-usage" IPs to re-test a failing mailbox on).
         self._proxy_use: dict[str, tuple] = {}
         self._stop = asyncio.Event()
+        # Set by the bot when mailboxes are added/removed/toggled, so the supervisor
+        # reacts right away instead of on its next 15 s round.
+        self._kick = asyncio.Event()
         # Dedicated pool for blocking IMAP work. Each account holds one thread
         # while it sits in IDLE (up to idle_timeout). Using the DEFAULT asyncio
         # pool here starves aiohttp's DNS resolver (shared with the bot), which
@@ -130,13 +133,28 @@ class MailWorker:
             return None
         return suid
 
+    def _stored_baseline(self, email: str, folder: str = "INBOX") -> tuple[int, int] | None:
+        """(UIDVALIDITY, watermark UID) as stored, or None if missing/corrupt."""
+        key = f"baseline_{email}" if folder == "INBOX" else f"baseline_{email}_{folder}"
+        stored = self.storage.get_setting(key)
+        if not stored:
+            return None
+        try:
+            sval, suid = (int(x) for x in stored.split(":"))
+        except ValueError:
+            return None
+        return sval, suid
+
     def _advance_baseline(self, email: str, uidval: int, uidnext: int, folder: str = "INBOX") -> None:
         """Move the watermark up to UIDNEXT after a fully-processed pass, so mail we
         already examined (non-matching, or delivered) is never fetched again."""
         key = f"baseline_{email}" if folder == "INBOX" else f"baseline_{email}_{folder}"
         self.storage.set_setting(key, f"{uidval}:{uidnext}")
 
-    async def _deliver(self, acc: Account, client: ImapAccountClient, mails, folder: str) -> bool:
+    async def _deliver(
+        self, acc: Account, client: ImapAccountClient, mails, folder: str,
+        t_wake: float | None = None, t_fetched: float | None = None,
+    ) -> bool:
         """Catch a batch from one folder. New order: save the content locally (HTML +
         DB row, sent=0), DELETE it from the mailbox right away, and only THEN push it to
         Telegram. The mailbox is freed without waiting on Telegram; because the content
@@ -181,6 +199,8 @@ class MailWorker:
                 log.warning("%s[%s]: could not save mail uid=%s: %s", acc.email, folder, mail.uid, e)
                 self._failed.setdefault(acc.email, set()).add(suid(mail))
 
+        t_saved = time.monotonic()
+
         # Free the mailbox NOW — the content is already persisted locally, so this is
         # safe even if Telegram is slow or down. Delivery happens below / via resender.
         if saved and acc.delete_mode != "off":
@@ -190,6 +210,25 @@ class MailWorker:
                 acc.delete_mode,
                 self.config.defaults.trash_folder,
                 folder,
+            )
+        t_done = time.monotonic()
+        if t_wake is not None and t_fetched is not None:
+            # Where the time goes, per caught batch. "age" is now minus the mail's Date
+            # header (sender clock): it covers SMTP transit + the server's IDLE push.
+            # If age is large but the total here is small, the delay is upstream.
+            ages = []
+            now_utc = datetime.now(timezone.utc)
+            for m in mails:
+                dt = getattr(m, "dt", None)
+                if dt is not None and dt.tzinfo is not None:
+                    ages.append(f"{(now_utc - dt).total_seconds():.0f}s")
+            log.info(
+                "%s[%s]: %d mail(s) %s %.2fs after wake (fetch %.2fs, save %.2fs, %s %.2fs)%s",
+                acc.email, folder, len(mails),
+                "removed" if acc.delete_mode != "off" else "processed",
+                t_done - t_wake, t_fetched - t_wake, t_saved - t_fetched,
+                acc.delete_mode, t_done - t_saved,
+                f"; age since Date: {', '.join(ages)}" if ages else "",
             )
 
         # Deliver to Telegram. A failure here no longer blocks anything: the row stays
@@ -209,18 +248,23 @@ class MailWorker:
 
     async def run(self) -> None:
         """Supervisor: keeps a task running for every enabled account."""
+        startup = True
         while not self._stop.is_set():
+            self._kick.clear()
             enabled = {a.email: a for a in self.storage.get_accounts(only_enabled=True)}
             # Round-robin home-proxy slots: sort emails and give each a stable index,
             # so homes spread evenly across the pool instead of clustering by hash.
             slots = {e: i for i, e in enumerate(sorted(enabled))}
-            # start new / restart finished tasks
+            # start new / restart finished tasks. Only the startup batch is jittered
+            # (that's the burst that upsets t-online); a mailbox added later starts
+            # right away — the jitter used to leave it unwatched for up to ~30 s.
             for email, acc in enabled.items():
                 t = self._tasks.get(email)
                 if t is None or t.done():
                     self._tasks[email] = asyncio.create_task(
-                        self._account_loop(acc, slots[email])
+                        self._account_loop(acc, slots[email], jitter=startup)
                     )
+            startup = False
             # drop tasks for removed/disabled accounts
             for email in list(self._tasks):
                 if email not in enabled:
@@ -228,12 +272,17 @@ class MailWorker:
                     self.status.drop(email)
                     self._proxy_use.pop(email, None)
             try:
-                await asyncio.wait_for(self._stop.wait(), timeout=15)
+                await asyncio.wait_for(self._kick.wait(), timeout=15)
             except asyncio.TimeoutError:
                 pass
 
+    def kick(self) -> None:
+        """Re-scan the account list now (call after adding/removing/toggling boxes)."""
+        self._kick.set()
+
     def stop(self) -> None:
         self._stop.set()
+        self._kick.set()
         for t in self._tasks.values():
             t.cancel()
         self._pool.shutdown(wait=False)
@@ -356,7 +405,7 @@ class MailWorker:
         self._proxy_use[email] = self._proxy_key(proxy)
         st.proxy_label = self._proxy_label(proxy)
 
-    async def _account_loop(self, acc: Account, slot: int = 0) -> None:
+    async def _account_loop(self, acc: Account, slot: int = 0, jitter: bool = True) -> None:
         # A manual override (acc.proxy) pins to one IP; otherwise direct_hosts (web.de/gmx)
         # connect without a proxy and the rest spread across the shared pool.
         current_override = (acc.proxy or "").strip()
@@ -380,6 +429,7 @@ class MailWorker:
         secondary: list[str] | None = None   # Spam/Trash, discovered on first connect
         last_secondary = 0.0
         sec_interval = max(self.config.defaults.secondary_scan_seconds, 60)
+        status_session = -1   # IMAP session whose INBOX STATUS we've already read
         log.info(
             "Watching %s (mode=%s, idle=%s, %s)",
             acc.email, acc.delete_mode, use_idle,
@@ -388,9 +438,9 @@ class MailWorker:
         )
         # Stagger first connects so many mailboxes don't hit one proxy IP at once
         # on startup (t-online drops a burst from a single IP otherwise).
-        jitter = max(self.config.defaults.startup_jitter_seconds, 0)
-        if jitter:
-            await asyncio.sleep(random.uniform(0, jitter))
+        jitter_s = max(self.config.defaults.startup_jitter_seconds, 0) if jitter else 0
+        if jitter_s:
+            await asyncio.sleep(random.uniform(0, jitter_s))
         while not self._stop.is_set():
             try:
                 # Pick up a manual "Сменить IP" change from the menu, even while this
@@ -421,10 +471,13 @@ class MailWorker:
                 # catch-up fetch of UNSEEN then picks up anything missed meanwhile.
                 if first:
                     first = False
+                    t_wake = time.monotonic()
                 elif use_idle:
                     await self._to_thread(client.wait_idle, idle_timeout)
+                    t_wake = client.last_wake or time.monotonic()
                 else:
                     await asyncio.sleep(interval)
+                    t_wake = time.monotonic()
 
                 # Periodically drift back to the home proxy once it is healthy again,
                 # so an outage never leaves mailboxes permanently off-balance. Gated by
@@ -470,10 +523,19 @@ class MailWorker:
                         secondary.append(roles["trash"])
                     log.info("%s: extra folders watched = %s", acc.email, secondary or "none")
 
-                # INBOX — real-time via IDLE. Establish / read the watermark: only
-                # forward mail newer than when this mailbox started being watched.
-                uidval, uidnext = await self._to_thread(client.folder_baseline)
-                min_uid = self._baseline_min_uid(acc.email, uidval, uidnext)
+                # INBOX — real-time via IDLE. The UID watermark decides what's new: only
+                # mail newer than when this mailbox started being watched. STATUS costs
+                # a round trip, so it runs once per IMAP session (to create the first
+                # baseline and catch a UIDVALIDITY change, which only happens across
+                # sessions); after an IDLE wake the stored watermark is enough.
+                stored = self._stored_baseline(acc.email)
+                if status_session != client.session_id or stored is None:
+                    uidval, uidnext = await self._to_thread(client.folder_baseline)
+                    min_uid = self._baseline_min_uid(acc.email, uidval, uidnext)
+                    status_session = client.session_id
+                else:
+                    uidval, min_uid = stored
+                    uidnext = 0
                 st.last_ok = time.time()
                 st.checks += 1
                 st.last_error = ""
@@ -481,12 +543,15 @@ class MailWorker:
                 st.verified_invalid = False
                 st.verify_note = ""
                 if min_uid is not None:
-                    mails = await self._to_thread(
-                        client.fetch_unseen_matching, acc.match_patterns, min_uid
+                    mails, max_uid = await self._to_thread(
+                        client.fetch_new_matching, acc.match_patterns, min_uid
                     )
-                    if await self._deliver(acc, client, mails, "INBOX"):
-                        # Everything up to UIDNEXT handled -> don't re-scan it next time.
-                        self._advance_baseline(acc.email, uidval, uidnext, "INBOX")
+                    t_fetched = time.monotonic()
+                    if await self._deliver(acc, client, mails, "INBOX", t_wake, t_fetched):
+                        # Everything seen so far handled -> don't re-scan it next time.
+                        mark = max(min_uid, uidnext, max_uid + 1 if max_uid else 0)
+                        if mark != min_uid:
+                            self._advance_baseline(acc.email, uidval, mark, "INBOX")
 
                 # Spam/Trash — swept on an interval (cheap, not real-time), then we
                 # re-select INBOX so IDLE keeps watching the inbox in real time.
@@ -498,11 +563,16 @@ class MailWorker:
                             fmin = self._baseline_min_uid(acc.email, fuv, fun, folder)
                             if fmin is None:
                                 continue
-                            fmails = await self._to_thread(
-                                client.fetch_unseen_matching, acc.match_patterns, fmin, folder
+                            t_sweep = time.monotonic()
+                            fmails, fmax = await self._to_thread(
+                                client.fetch_new_matching, acc.match_patterns, fmin, folder,
+                                True,  # unseen only: don't forward what YOU read & binned
                             )
-                            if await self._deliver(acc, client, fmails, folder):
-                                self._advance_baseline(acc.email, fuv, fun, folder)
+                            if await self._deliver(
+                                acc, client, fmails, folder, t_sweep, time.monotonic()
+                            ):
+                                fmark = max(fmin, fun, fmax + 1 if fmax else 0)
+                                self._advance_baseline(acc.email, fuv, fmark, folder)
                         except Exception as e:  # noqa: BLE001
                             log.warning("%s: sweep %s failed: %s", acc.email, folder, e)
                     await self._to_thread(client.set_folder, "INBOX")

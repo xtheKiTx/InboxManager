@@ -174,16 +174,25 @@ def _build_pool(config: Config, storage: Storage) -> list:
     return pool
 
 
-def _test_login(host: str, port: int, email: str, password: str, pool: list) -> tuple[bool, str]:
+def _test_login(
+    host: str, port: int, email: str, password: str, pool: list
+) -> tuple[bool, str, tuple[int, int] | None]:
     """Try logging in through each proxy in the pool until one works. Returns
-    (ok, error). A bad/flaky proxy no longer blocks adding a valid mailbox — only a
-    failure on EVERY proxy (usually wrong credentials) is reported as not authorized."""
+    (ok, error, (UIDVALIDITY, UIDNEXT) of INBOX or None). A bad/flaky proxy no longer
+    blocks adding a valid mailbox — only a failure on EVERY proxy (usually wrong
+    credentials) is reported as not authorized. The INBOX position is read in the same
+    session so the mailbox is watched from THIS moment, not from whenever the worker
+    gets round to its first pass (mail sent in between used to be silently skipped)."""
     last_err = "не удалось подключиться"
     for proxy in pool or [None]:
         client = ImapAccountClient(host, port, email, password, proxy=proxy)
         try:
             client.connect()
-            return True, ""
+            try:
+                baseline = client.folder_baseline()
+            except Exception:  # noqa: BLE001 — login worked; worker sets it later
+                baseline = None
+            return True, "", baseline
         except Exception as e:  # noqa: BLE001
             last_err = str(e)[:200]
         finally:
@@ -191,7 +200,7 @@ def _test_login(host: str, port: int, email: str, password: str, pool: list) -> 
                 client.close()
             except Exception:
                 pass
-    return False, last_err
+    return False, last_err, None
 
 
 class FilterFlow(StatesGroup):
@@ -636,8 +645,12 @@ HELP = (
 )
 
 
-def build_router(storage: Storage, config: Config, status=None) -> Router:
+def build_router(
+    storage: Storage, config: Config, status=None, on_accounts_changed=None
+) -> Router:
     router = Router()
+    # Nudges the mail worker to re-read the account list now instead of within 15 s.
+    kick = on_accounts_changed or (lambda: None)
     router.message.filter(AllowedUser(config.telegram.allowed_user_ids))
     router.callback_query.filter(AllowedUser(config.telegram.allowed_user_ids))
 
@@ -759,6 +772,7 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
         except Exception as e:
             await message.answer(f"Could not add {email}: {e}")
             return
+        kick()
         await message.answer(
             f"Added {email} ({host}:{port}), delete_mode={config.defaults.delete_mode}.\n"
             "Restart the service (or it will pick it up on next cycle)."
@@ -768,6 +782,7 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
     async def cmd_del(message: Message, command: CommandObject) -> None:
         email = (command.args or "").strip()
         ok = storage.remove_account(email) if email else False
+        kick()
         await message.answer(f"Removed {email}." if ok else "Mailbox not found.")
 
     @router.message(Command("list"))
@@ -911,15 +926,21 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
                 continue
             host, port = guess
             test_pool = [None] if host in set(config.defaults.direct_hosts or []) else pool
-            ok, err = await asyncio.to_thread(_test_login, host, port, email, password, test_pool)
+            ok, err, baseline = await asyncio.to_thread(
+                _test_login, host, port, email, password, test_pool
+            )
             if not ok:
                 auth_fail.append((email, err))
                 continue
             if storage.account_exists(email):
                 storage.update_account(email, password, host, port)
+                if baseline:  # keep an existing watermark: it may have unprocessed mail
+                    storage.set_baseline(email, *baseline, only_if_missing=True)
                 updated.append(email)
             else:
                 storage.add_account(email, password, host, port, config.defaults.delete_mode)
+                if baseline:
+                    storage.set_baseline(email, *baseline)
                 added.append(email)
 
         targets = added + updated
@@ -1132,6 +1153,7 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
         emails = data.get("emails") or []
         for e in emails:
             storage.assign_filter(e, fid or None)
+        kick()  # filter chosen -> start watching with it right away
         await state.set_state(AssignFlow.senders)
         kb = InlineKeyboardMarkup(
             inline_keyboard=[[InlineKeyboardButton(text="⏭ Пропустить", callback_data="asg:skip")]]
@@ -1161,6 +1183,7 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
     @router.callback_query(F.data == "asg:skip")
     async def cb_asg_skip(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
+        kick()
         await cq.answer()
         await _safe_edit(cq, "✅ Готово — ящики в работе.", main_menu_kb())
 
@@ -1208,6 +1231,7 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
             await cq.answer("Ящик не найден", show_alert=True)
             return
         storage.set_enabled(a.email, not a.enabled)
+        kick()
         await cq.answer("Включён" if not a.enabled else "Выключен")
         v = account_detail_view(storage, acc_id, status)
         if v:
@@ -1364,6 +1388,7 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
         a = storage.get_account_by_id(acc_id)
         if a:
             storage.archive_account(a.email)
+            kick()
         await cq.answer("Ящик в архиве")
         text, kb = accounts_view(storage)
         await _safe_edit(cq, text, kb)
@@ -1499,6 +1524,7 @@ def build_router(storage: Storage, config: Config, status=None) -> Router:
         if not ok:
             await cq.answer(f"Не удалось: {info}", show_alert=True)
             return
+        kick()
         await cq.answer("Восстановлено")
         text, kb = accounts_view(storage)
         await _safe_edit(cq, f"♻️ Восстановлено: <b>{html.escape(info)}</b>\n\n{text}", kb)

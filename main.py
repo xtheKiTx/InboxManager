@@ -36,9 +36,9 @@ async def main() -> None:
     status = StatusRegistry()
     bot = Bot(config.telegram.bot_token)
     dp = Dispatcher()
-    dp.include_router(build_router(storage, config, status))
-
     worker = MailWorker(bot, storage, config, status)
+    dp.include_router(build_router(storage, config, status, on_accounts_changed=worker.kick))
+
     worker_task = asyncio.create_task(worker.run())
     heartbeat = HeartbeatService(bot, storage, config, status)
     heartbeat_task = asyncio.create_task(heartbeat.run())
