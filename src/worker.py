@@ -188,7 +188,7 @@ class MailWorker:
                 else:
                     email_id = self.storage.add_email(
                         acc.email, suid(mail), mail.from_, mail.subject, mail.date,
-                        str(path), cap=200, sent=0,
+                        str(path), cap=200, sent=0, owner_tg=acc.owner_tg,
                     )
                     already_sent = False
                 saved.append(mail.uid)
@@ -670,11 +670,15 @@ class MailWorker:
 
     async def _send_notify(self, acc: Account, mail, email_id: int) -> bool:
         """Compact push: Login / From / Subject + a button that loads the HTML on tap.
+        Goes ONLY to the mailbox owner — a partner's mail never reaches the admin, and
+        the admin's own mail never reaches a partner. An ownerless box (shouldn't happen
+        after startup claims orphans) falls back to the admin ids.
         Returns True if delivered to at least one user (so the row can be marked sent)."""
         text = _notify_text(acc.email, mail.from_, mail.subject, mail.date)
         kb = _notify_kb(email_id)
+        recipients = [acc.owner_tg] if acc.owner_tg else list(self.config.telegram.allowed_user_ids)
         ok = False
-        for uid in self.config.telegram.allowed_user_ids:
+        for uid in recipients:
             try:
                 await self.bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML")
                 ok = True
@@ -729,8 +733,10 @@ class ResendService:
     async def _send_row(self, r: dict) -> bool:
         text = _notify_text(r["email"], r["from_addr"], r["subject"], r["date_str"])
         kb = _notify_kb(r["id"])
+        owner_tg = r["owner_tg"] if "owner_tg" in r.keys() else 0
+        recipients = [owner_tg] if owner_tg else list(self.config.telegram.allowed_user_ids)
         ok = False
-        for uid in self.config.telegram.allowed_user_ids:
+        for uid in recipients:
             try:
                 await self.bot.send_message(uid, text, reply_markup=kb, parse_mode="HTML")
                 ok = True
@@ -780,72 +786,86 @@ class HeartbeatService:
         except asyncio.TimeoutError:
             pass
 
+    def _group_by_owner(self, rows) -> dict[int, list]:
+        """email -> owner_tg from the DB, then statuses bucketed per owner. A status whose
+        mailbox is gone (deleted) is dropped. Every admin always gets a bucket (possibly
+        empty) so the 'alive' signal reaches them even with no mailboxes of their own."""
+        owner_of = {a.email: a.owner_tg for a in self.storage.get_accounts()}
+        groups: dict[int, list] = {tg: [] for tg in self.config.telegram.allowed_user_ids}
+        for s in rows:
+            tg = owner_of.get(s.email)
+            if not tg:
+                continue
+            groups.setdefault(tg, []).append(s)
+        return groups
+
     async def _tick(self) -> None:
         now = time.time()
         rows = self.status.all()
-        await self._check_alerts(rows, now)       # (2)
-        await self._update_heartbeat(rows)        # (1)
-        await self._ping_healthcheck(rows)        # (3)
+        groups = self._group_by_owner(rows)
+        await self._check_alerts(groups, now)     # (2) per owner
+        await self._update_heartbeat(groups)      # (1) per owner
+        await self._ping_healthcheck(rows)        # (3) server-wide
         try:
             self.storage.purge_expired_archives(7)   # drop archived mailboxes older than 7 days
         except Exception as e:  # noqa: BLE001
             log.warning("archive purge failed: %s", e)
 
-    # (2) alert only on sustained failure / recovery
-    async def _check_alerts(self, rows, now: float) -> None:
+    # (2) alert only on sustained failure / recovery — each owner about their own boxes
+    async def _check_alerts(self, groups: dict[int, list], now: float) -> None:
         grace = max(self.config.defaults.down_alert_seconds, 30)
-        for s in rows:
-            reference = max(s.last_ok, s.started)
-            down = (not s.connected) and (now - reference > grace)
-            was = self._alerted.get(s.email, False)
-            if down and not was:
-                self._alerted[s.email] = True
-                err = (s.last_error or "нет соединения")[:200]
-                head = (
-                    f"⛔ Невалид: {s.email}" if s.verified_invalid
-                    else f"🔴 Проблема: {s.email} не отвечает {int(now - reference)} сек."
-                )
-                body = f"\nОшибка: {err}"
-                if s.verify_note:
-                    body += f"\nПроверка: {s.verify_note}"
-                await self._broadcast(head + body)
-            elif s.connected and was:
-                self._alerted[s.email] = False
-                await self._broadcast(f"🟢 Восстановлено: {s.email} снова на связи.")
+        for tg, rows in groups.items():
+            for s in rows:
+                reference = max(s.last_ok, s.started)
+                down = (not s.connected) and (now - reference > grace)
+                was = self._alerted.get(s.email, False)
+                if down and not was:
+                    self._alerted[s.email] = True
+                    err = (s.last_error or "нет соединения")[:200]
+                    head = (
+                        f"⛔ Невалид: {s.email}" if s.verified_invalid
+                        else f"🔴 Проблема: {s.email} не отвечает {int(now - reference)} сек."
+                    )
+                    body = f"\nОшибка: {err}"
+                    if s.verify_note:
+                        body += f"\nПроверка: {s.verify_note}"
+                    await self._send(tg, head + body)
+                elif s.connected and was:
+                    self._alerted[s.email] = False
+                    await self._send(tg, f"🟢 Восстановлено: {s.email} снова на связи.")
 
-    # (1) silent edit-in-place "alive" message
-    async def _update_heartbeat(self, rows) -> None:
-        total = len(rows)
-        ok = sum(1 for s in rows if s.connected)
+    # (1) silent edit-in-place "alive" message — one per owner, their own boxes only
+    async def _update_heartbeat(self, groups: dict[int, list]) -> None:
         ts = datetime.now().strftime("%H:%M:%S")
-        if total == 0:
-            icon = "⚪"
-        elif ok == total:
-            icon = "🟢"
-        elif ok == 0:
-            icon = "🔴"
-        else:
-            icon = "🟡"
-        text = f"{icon} Inbox Manager жив\nЯщиков на связи: {ok}/{total}\nОбновлено: {ts}"
-
-        for uid in self.config.telegram.allowed_user_ids:
-            key = f"heartbeat_msg_{uid}"
+        for tg, rows in groups.items():
+            total = len(rows)
+            ok = sum(1 for s in rows if s.connected)
+            if total == 0:
+                icon = "⚪"
+            elif ok == total:
+                icon = "🟢"
+            elif ok == 0:
+                icon = "🔴"
+            else:
+                icon = "🟡"
+            text = f"{icon} Inbox Manager жив\nЯщиков на связи: {ok}/{total}\nОбновлено: {ts}"
+            key = f"heartbeat_msg_{tg}"
             mid = self.storage.get_setting(key)
             try:
                 if mid:
-                    await self.bot.edit_message_text(text, chat_id=uid, message_id=int(mid))
+                    await self.bot.edit_message_text(text, chat_id=tg, message_id=int(mid))
                 else:
-                    m = await self.bot.send_message(uid, text, disable_notification=True)
+                    m = await self.bot.send_message(tg, text, disable_notification=True)
                     self.storage.set_setting(key, str(m.message_id))
             except Exception as e:
                 if "not modified" in str(e).lower():
                     continue  # identical text within the same second — fine
                 # message deleted/too old to edit -> send a fresh one, remember its id
                 try:
-                    m = await self.bot.send_message(uid, text, disable_notification=True)
+                    m = await self.bot.send_message(tg, text, disable_notification=True)
                     self.storage.set_setting(key, str(m.message_id))
                 except Exception as e2:
-                    log.warning("heartbeat to %s failed: %s", uid, e2)
+                    log.warning("heartbeat to %s failed: %s", tg, e2)
 
     # (3) external dead-man switch
     async def _ping_healthcheck(self, rows) -> None:
@@ -866,9 +886,8 @@ class HeartbeatService:
         except Exception as e:  # noqa: BLE001
             log.warning("healthcheck ping failed: %s", e)
 
-    async def _broadcast(self, text: str) -> None:
-        for uid in self.config.telegram.allowed_user_ids:
-            try:
-                await self.bot.send_message(uid, text)
-            except Exception as e:
-                log.warning("alert to %s failed: %s", uid, e)
+    async def _send(self, uid: int, text: str) -> None:
+        try:
+            await self.bot.send_message(uid, text)
+        except Exception as e:
+            log.warning("alert to %s failed: %s", uid, e)

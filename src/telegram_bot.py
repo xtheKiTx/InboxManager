@@ -51,30 +51,48 @@ def human_bytes(n: int) -> str:
     return f"{n:.1f} TB"
 
 
-class AllowedUser(Filter):
-    def __init__(self, allowed: list[int]) -> None:
-        self.allowed = set(allowed)
+class ActiveUser(Filter):
+    """Lets through the bot's admins (ids from config) and any partner whose request
+    the admin approved (status 'active' in the DB). Everyone else — unknown, pending or
+    blocked — falls through to the gate router, which runs the approval flow. Checked
+    live per event, so approving/blocking a partner takes effect without a restart."""
+
+    def __init__(self, storage: Storage, admin_ids: list[int]) -> None:
+        self.storage = storage
+        self.admin_ids = set(admin_ids)
 
     async def __call__(self, event) -> bool:
-        # Works for both Message and CallbackQuery (both have .from_user).
-        user = getattr(event, "from_user", None)
-        return bool(user and user.id in self.allowed)
+        user = getattr(event, "from_user", None)  # Message and CallbackQuery both have it
+        if not user:
+            return False
+        if user.id in self.admin_ids:
+            return True
+        row = self.storage.get_user(user.id)
+        return bool(row and row["status"] == "active")
 
 
-def main_menu_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="➕ Добавить почту", callback_data="menu:add")],
-            [
-                InlineKeyboardButton(text="🧩 Фильтры", callback_data="menu:filters"),
-                InlineKeyboardButton(text="📬 Список почт", callback_data="menu:accounts"),
-            ],
-            [
-                InlineKeyboardButton(text="🗄 Архив", callback_data="menu:archive"),
-                InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:home"),
-            ],
-        ]
-    )
+def _owned_account(storage: Storage, acc_id, owner_id: int):
+    """The account by id, but only if it belongs to this owner — so a guessed id from
+    another partner never resolves. Returns None otherwise (handlers show 'not found')."""
+    a = storage.get_account_by_id(acc_id)
+    return a if (a and a.owner_id == owner_id) else None
+
+
+def main_menu_kb(is_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="➕ Добавить почту", callback_data="menu:add")],
+        [
+            InlineKeyboardButton(text="🧩 Фильтры", callback_data="menu:filters"),
+            InlineKeyboardButton(text="📬 Список почт", callback_data="menu:accounts"),
+        ],
+        [
+            InlineKeyboardButton(text="🗄 Архив", callback_data="menu:archive"),
+            InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:home"),
+        ],
+    ]
+    if is_admin:
+        rows.insert(0, [InlineKeyboardButton(text="👑 Партнёры", callback_data="adm:home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # --- Persistent reply keyboard (the bar that stays below the input, always visible) ---
@@ -90,27 +108,34 @@ BTN_HOME = "🏠 Меню"
 MENU_BAR_HINT = "⌨️ Быстрые кнопки снизу — всегда под рукой 👇"
 
 
-def reply_menu_kb() -> ReplyKeyboardMarkup:
+BTN_PARTNERS = "👑 Партнёры"
+
+
+def reply_menu_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
     """Persistent bar under the text field. Stays visible across the whole chat
     (is_persistent), shrinks to a neat size (resize_keyboard). Tapping a button sends
     its label as text, which the matching @router.message(F.text == ...) handler opens."""
+    keyboard = [
+        [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_LIST)],
+        [KeyboardButton(text=BTN_FILTERS), KeyboardButton(text=BTN_ARCHIVE)],
+        [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_TRAFFIC)],
+        [KeyboardButton(text=BTN_HOME)],
+    ]
+    if is_admin:
+        keyboard.append([KeyboardButton(text=BTN_PARTNERS)])
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_LIST)],
-            [KeyboardButton(text=BTN_FILTERS), KeyboardButton(text=BTN_ARCHIVE)],
-            [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_TRAFFIC)],
-            [KeyboardButton(text=BTN_HOME)],
-        ],
+        keyboard=keyboard,
         resize_keyboard=True,
         is_persistent=True,
     )
 
 
-def main_menu_text(storage: Storage, status) -> str:
-    accs = storage.get_accounts()
+def main_menu_text(storage: Storage, status, owner_id: int) -> str:
+    accs = storage.get_accounts(owner_id=owner_id)
     total = len(accs)
     enabled = sum(1 for a in accs if a.enabled)
-    connected = sum(1 for s in status.all() if s.connected) if status else 0
+    mine = {a.email for a in accs}
+    connected = sum(1 for s in status.all() if s.connected and s.email in mine) if status else 0
     return (
         "🏠 <b>Inbox Manager</b>\n\n"
         f"📮 Ящиков: <b>{total}</b>   ·   включено: <b>{enabled}</b>   ·   "
@@ -237,8 +262,8 @@ def _split_patterns(text: str) -> list[str]:
     return out
 
 
-def filters_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
-    filters = storage.list_filters()
+def filters_view(storage: Storage, owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    filters = storage.list_filters(owner_id=owner_id)
     if not filters:
         text = (
             "🧩 <b>Фильтры</b>\n\n"
@@ -263,9 +288,9 @@ def filters_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def filter_detail_view(storage: Storage, fid: int):
+def filter_detail_view(storage: Storage, fid: int, owner_id: int):
     f = storage.get_filter(fid)
-    if not f:
+    if not f or f["owner_id"] != owner_id:
         return None
     if f["senders"]:
         senders = "\n".join(f"  • {html.escape(s)}" for s in f["senders"])
@@ -293,9 +318,9 @@ def filter_detail_view(storage: Storage, fid: int):
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def filter_delkw_view(storage: Storage, fid: int):
+def filter_delkw_view(storage: Storage, fid: int, owner_id: int):
     f = storage.get_filter(fid)
-    if not f:
+    if not f or f["owner_id"] != owner_id:
         return None
     rows = [
         [InlineKeyboardButton(text=f"➖ {s}", callback_data=f"flt:rmkw:{fid}:{i}")]
@@ -310,8 +335,10 @@ def filter_delkw_view(storage: Storage, fid: int):
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def assign_picker(storage: Storage, emails: list[str]) -> tuple[str, InlineKeyboardMarkup]:
-    filters = storage.list_filters()
+def assign_picker(
+    storage: Storage, emails: list[str], owner_id: int
+) -> tuple[str, InlineKeyboardMarkup]:
+    filters = storage.list_filters(owner_id=owner_id)
     rows = [
         [InlineKeyboardButton(text=f"🧩 {f['name']}", callback_data=f"asg:set:{f['id']}")]
         for f in filters
@@ -388,8 +415,8 @@ def _ago(ts: int | None) -> str:
     return f"{sec // 86400} дн назад"
 
 
-def accounts_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
-    accs = storage.get_accounts()
+def accounts_view(storage: Storage, owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    accs = storage.get_accounts(owner_id=owner_id)
     if not accs:
         rows = [
             [InlineKeyboardButton(text="➕ Добавить почту", callback_data="menu:add")],
@@ -416,8 +443,8 @@ def accounts_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def account_detail_view(storage: Storage, acc_id: int, status=None):
-    a = storage.get_account_by_id(acc_id)
+def account_detail_view(storage: Storage, acc_id: int, status=None, owner_id: int = 0):
+    a = _owned_account(storage, acc_id, owner_id)
     if not a:
         return None
     cnt = storage.count_emails(a.email)
@@ -477,8 +504,8 @@ def account_detail_view(storage: Storage, acc_id: int, status=None):
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def account_proxy_view(storage: Storage, config: Config, acc_id: int):
-    a = storage.get_account_by_id(acc_id)
+def account_proxy_view(storage: Storage, config: Config, acc_id: int, owner_id: int):
+    a = _owned_account(storage, acc_id, owner_id)
     if not a:
         return None
     cur = (a.proxy or "").strip()
@@ -508,8 +535,8 @@ def account_proxy_view(storage: Storage, config: Config, acc_id: int):
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def account_delkw_view(storage: Storage, acc_id: int):
-    a = storage.get_account_by_id(acc_id)
+def account_delkw_view(storage: Storage, acc_id: int, owner_id: int):
+    a = _owned_account(storage, acc_id, owner_id)
     if not a:
         return None
     if not a.keywords:
@@ -541,8 +568,8 @@ def _email_label(e: dict) -> str:
     return f"{dt} · {_trim(e['from_addr'], 20)} · {_trim(e['subject'], 28)}"
 
 
-def emails_view(storage: Storage, acc_id: int, page: int = 0):
-    a = storage.get_account_by_id(acc_id)
+def emails_view(storage: Storage, acc_id: int, page: int = 0, owner_id: int = 0):
+    a = _owned_account(storage, acc_id, owner_id)
     if not a:
         return None
     items = storage.list_emails(a.email, limit=1000)
@@ -586,8 +613,8 @@ def _days_left(archived_at: int, keep: int = 7) -> float:
     return max(0.0, left)
 
 
-def archive_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
-    items = storage.list_archived()
+def archive_view(storage: Storage, owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    items = storage.list_archived(owner_id=owner_id)
     if not items:
         rows = [[InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")]]
         return "🗄 Архив пуст.", InlineKeyboardMarkup(inline_keyboard=rows)
@@ -606,9 +633,9 @@ def archive_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def archive_detail_view(storage: Storage, arc_id: int):
+def archive_detail_view(storage: Storage, arc_id: int, owner_id: int):
     it = storage.get_archived(arc_id)
-    if not it:
+    if not it or (it["owner_id"] or 0) != owner_id:
         return None
     snap = json.loads(it["snapshot"])
     d = datetime.fromtimestamp(it["archived_at"]).strftime("%d.%m.%Y %H:%M")
@@ -630,6 +657,85 @@ def archive_detail_view(storage: Storage, arc_id: int):
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _user_label(u: dict) -> str:
+    name = u["name"] or f"id {u['tg_id']}"
+    return f"{name} (id {u['tg_id']})"
+
+
+def admin_home_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
+    pending = storage.list_users(role="partner", status="pending")
+    active = storage.list_users(role="partner", status="active")
+    blocked = storage.list_users(role="partner", status="blocked")
+    lines = ["👑 <b>Партнёры</b>\n"]
+    rows: list[list[InlineKeyboardButton]] = []
+    if pending:
+        lines.append(f"⏳ <b>Заявки</b> ({len(pending)}):")
+        for u in pending:
+            lines.append(f"• {html.escape(_user_label(u))}")
+            rows.append([
+                InlineKeyboardButton(text=f"✅ Одобрить {u['name'] or u['tg_id']}",
+                                     callback_data=f"adm:approve:{u['id']}"),
+                InlineKeyboardButton(text="✖", callback_data=f"adm:reject:{u['id']}"),
+            ])
+        lines.append("")
+    if active:
+        lines.append(f"🟢 <b>Активные</b> ({len(active)}):")
+        for u in active:
+            n = storage.count_accounts(u["id"])
+            lines.append(f"• {html.escape(_user_label(u))} — почт: {n}")
+            rows.append([InlineKeyboardButton(
+                text=f"👤 {u['name'] or u['tg_id']} ({n})", callback_data=f"adm:user:{u['id']}"
+            )])
+        lines.append("")
+    if blocked:
+        lines.append(f"⛔ <b>Заблокированы</b> ({len(blocked)}):")
+        for u in blocked:
+            rows.append([InlineKeyboardButton(
+                text=f"🚫 {u['name'] or u['tg_id']}", callback_data=f"adm:user:{u['id']}"
+            )])
+    if not (pending or active or blocked):
+        lines.append("Партнёров пока нет. Дай человеку ссылку на бота — он нажмёт «Старт», "
+                     "и его заявка появится здесь.")
+    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def admin_user_view(storage: Storage, uid: int, status=None):
+    u = storage.get_user_by_id(uid)
+    if not u or u["role"] == "admin":
+        return None
+    accs = storage.get_accounts(owner_id=uid)
+    st_badge = {"active": "🟢 активен", "pending": "⏳ заявка", "blocked": "⛔ заблокирован"}
+    lines = [
+        f"👤 <b>{html.escape(_user_label(u))}</b>",
+        f"Статус: {st_badge.get(u['status'], u['status'])}",
+        f"Почт в работе: {len(accs)}\n",
+    ]
+    if accs:
+        for a in accs:
+            s = _account_status(status, a.email)
+            dot = "🟢" if (s and s.connected) else ("🔴" if s else "⚪")
+            cnt = storage.count_emails(a.email)
+            mark = "" if a.enabled else "⛔ "
+            lines.append(f"{dot} {mark}{html.escape(a.email)} · писем: {cnt} · "
+                         f"последнее: {_ago(storage.last_email_at(a.email))}")
+    else:
+        lines.append("— пока ни одной почты —")
+    rows: list[list[InlineKeyboardButton]] = []
+    if u["status"] == "pending":
+        rows.append([InlineKeyboardButton(text="✅ Одобрить", callback_data=f"adm:approve:{uid}")])
+    if u["status"] == "active":
+        rows.append([InlineKeyboardButton(text="⛔ Заблокировать", callback_data=f"adm:block:{uid}")])
+    if u["status"] == "blocked":
+        rows.append([InlineKeyboardButton(text="▶️ Разблокировать", callback_data=f"adm:unblock:{uid}")])
+    rows.append([InlineKeyboardButton(text="🗑 Удалить партнёра", callback_data=f"adm:del:{uid}")])
+    rows.append([
+        InlineKeyboardButton(text="⬅ К партнёрам", callback_data="adm:home"),
+        InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 HELP = (
     "Inbox Manager\n\n"
     "Пользуйся кнопками: напиши /start (или любой текст) — откроется главное меню:\n"
@@ -646,24 +752,44 @@ HELP = (
 
 
 def build_router(
-    storage: Storage, config: Config, status=None, on_accounts_changed=None
+    storage: Storage, config: Config, status=None, on_accounts_changed=None,
+    bot_username: str = "",
 ) -> Router:
     router = Router()
     # Nudges the mail worker to re-read the account list now instead of within 15 s.
     kick = on_accounts_changed or (lambda: None)
-    router.message.filter(AllowedUser(config.telegram.allowed_user_ids))
-    router.callback_query.filter(AllowedUser(config.telegram.allowed_user_ids))
+    admin_ids = set(config.telegram.admin_ids)
+    router.message.filter(ActiveUser(storage, config.telegram.admin_ids))
+    router.callback_query.filter(ActiveUser(storage, config.telegram.admin_ids))
 
-    async def show_main(message: Message) -> None:
+    def acting(event) -> dict:
+        """The DB user record for whoever sent this event. A config admin not yet in the
+        DB (e.g. added to config after first run) is seeded on the spot."""
+        u = event.from_user
+        row = storage.get_user(u.id)
+        if row is None and u.id in admin_ids:
+            storage.ensure_admin(u.id, name=(u.username or u.full_name or ""))
+            row = storage.get_user(u.id)
+        return row or {"id": 0, "role": "partner", "status": "active", "tg_id": u.id}
+
+    def oid(event) -> int:
+        return acting(event)["id"]
+
+    def is_admin(event) -> bool:
+        return acting(event)["role"] == "admin"
+
+    async def show_main(event, message: Message) -> None:
         await message.answer(
-            main_menu_text(storage, status), reply_markup=main_menu_kb(), parse_mode="HTML"
+            main_menu_text(storage, status, oid(event)),
+            reply_markup=main_menu_kb(is_admin(event)), parse_mode="HTML",
         )
 
-    async def send_status(message: Message) -> None:
+    async def send_status(event, message: Message) -> None:
         if status is None:
             await message.answer("Статус недоступен.")
             return
-        rows = status.all()
+        mine = {a.email for a in storage.get_accounts(owner_id=oid(event))}
+        rows = [s for s in status.all() if s.email in mine]
         if not rows:
             await message.answer("Нет активных ящиков.")
             return
@@ -678,8 +804,8 @@ def build_router(
             lines.append(line)
         await message.answer("\n".join(lines))
 
-    async def send_traffic(message: Message) -> None:
-        t = storage.traffic_summary()
+    async def send_traffic(event, message: Message) -> None:
+        t = storage.traffic_summary(owner_id=oid(event))
         td, tot = t["today"], t["total"]
         lines = [
             "📊 Трафик (оценка по размеру писем):",
@@ -697,8 +823,8 @@ def build_router(
     async def cmd_menu(message: Message, state: FSMContext) -> None:
         await state.clear()
         # Install / refresh the persistent bar first, then the inline menu.
-        await message.answer(MENU_BAR_HINT, reply_markup=reply_menu_kb())
-        await show_main(message)
+        await message.answer(MENU_BAR_HINT, reply_markup=reply_menu_kb(is_admin(message)))
+        await show_main(message, message)
 
     @router.message(Command("help"))
     async def cmd_help(message: Message) -> None:
@@ -710,35 +836,43 @@ def build_router(
     @router.message(F.text == BTN_LIST)
     async def rb_list(message: Message, state: FSMContext) -> None:
         await state.clear()
-        text, kb = accounts_view(storage)
+        text, kb = accounts_view(storage, oid(message))
         await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     @router.message(F.text == BTN_FILTERS)
     async def rb_filters(message: Message, state: FSMContext) -> None:
         await state.clear()
-        text, kb = filters_view(storage)
+        text, kb = filters_view(storage, oid(message))
         await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     @router.message(F.text == BTN_ARCHIVE)
     async def rb_archive(message: Message, state: FSMContext) -> None:
         await state.clear()
-        text, kb = archive_view(storage)
+        text, kb = archive_view(storage, oid(message))
         await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     @router.message(F.text == BTN_STATUS)
     async def rb_status(message: Message, state: FSMContext) -> None:
         await state.clear()
-        await send_status(message)
+        await send_status(message, message)
 
     @router.message(F.text == BTN_TRAFFIC)
     async def rb_traffic(message: Message, state: FSMContext) -> None:
         await state.clear()
-        await send_traffic(message)
+        await send_traffic(message, message)
+
+    @router.message(F.text == BTN_PARTNERS)
+    async def rb_partners(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        if not is_admin(message):
+            return
+        text, kb = admin_home_view(storage)
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     @router.message(F.text == BTN_HOME)
     async def rb_home(message: Message, state: FSMContext) -> None:
         await state.clear()
-        await show_main(message)
+        await show_main(message, message)
 
     @router.message(F.text == BTN_ADD)
     async def rb_add(message: Message, state: FSMContext) -> None:
@@ -767,27 +901,37 @@ def build_router(
                 )
                 return
             host, port = guess
+        # An email is global-unique; refuse if someone else already works it.
+        existing = storage.get_account(email)
+        if existing and existing.owner_id != oid(message):
+            await message.answer("Этот ящик уже в работе у другого пользователя.")
+            return
         try:
-            storage.add_account(email, password, host, port, config.defaults.delete_mode)
+            if existing:
+                storage.update_account(email, password, host, port)
+            else:
+                storage.add_account(email, password, host, port,
+                                    config.defaults.delete_mode, owner_id=oid(message))
         except Exception as e:
             await message.answer(f"Could not add {email}: {e}")
             return
         kick()
-        await message.answer(
-            f"Added {email} ({host}:{port}), delete_mode={config.defaults.delete_mode}.\n"
-            "Restart the service (or it will pick it up on next cycle)."
-        )
+        await message.answer(f"Added {email} ({host}:{port}).")
+
+    def _owned_email(event, email: str) -> bool:
+        a = storage.get_account(email)
+        return bool(a and a.owner_id == oid(event))
 
     @router.message(Command("del"))
     async def cmd_del(message: Message, command: CommandObject) -> None:
         email = (command.args or "").strip()
-        ok = storage.remove_account(email) if email else False
+        ok = storage.remove_account(email) if email and _owned_email(message, email) else False
         kick()
         await message.answer(f"Removed {email}." if ok else "Mailbox not found.")
 
     @router.message(Command("list"))
     async def cmd_list(message: Message) -> None:
-        accounts = storage.get_accounts()
+        accounts = storage.get_accounts(owner_id=oid(message))
         if not accounts:
             await message.answer("No mailboxes yet. Use /add.")
             return
@@ -801,13 +945,15 @@ def build_router(
     @router.message(Command("on"))
     async def cmd_on(message: Message, command: CommandObject) -> None:
         email = (command.args or "").strip()
-        ok = storage.set_enabled(email, True)
+        ok = storage.set_enabled(email, True) if _owned_email(message, email) else False
+        kick()
         await message.answer(f"{email} enabled." if ok else "Mailbox not found.")
 
     @router.message(Command("off"))
     async def cmd_off(message: Message, command: CommandObject) -> None:
         email = (command.args or "").strip()
-        ok = storage.set_enabled(email, False)
+        ok = storage.set_enabled(email, False) if _owned_email(message, email) else False
+        kick()
         await message.answer(f"{email} disabled." if ok else "Mailbox not found.")
 
     @router.message(Command("mode"))
@@ -817,6 +963,9 @@ def build_router(
             await message.answer("Usage: /mode <email> <permanent|trash|off>")
             return
         email, mode = parts
+        if not _owned_email(message, email):
+            await message.answer("Mailbox not found.")
+            return
         try:
             ok = storage.set_delete_mode(email, mode)
         except ValueError as e:
@@ -831,7 +980,7 @@ def build_router(
             await message.answer("Usage: /kw_add <email> <keyword>")
             return
         email, kw = parts
-        ok = storage.add_keyword(email, kw)
+        ok = storage.add_keyword(email, kw) if _owned_email(message, email) else False
         await message.answer(f"Added filter '{kw}' to {email}." if ok else "Mailbox not found.")
 
     @router.message(Command("kw_del"))
@@ -841,22 +990,25 @@ def build_router(
             await message.answer("Usage: /kw_del <email> <keyword>")
             return
         email, kw = parts
-        ok = storage.remove_keyword(email, kw)
+        ok = storage.remove_keyword(email, kw) if _owned_email(message, email) else False
         await message.answer(f"Removed filter '{kw}'." if ok else "Not found.")
 
     @router.message(Command("kw_list"))
     async def cmd_kw_list(message: Message, command: CommandObject) -> None:
         email = (command.args or "").strip()
+        if not _owned_email(message, email):
+            await message.answer("Mailbox not found.")
+            return
         kws = storage.list_keywords(email)
         await message.answer(", ".join(kws) if kws else "(empty — forwards everything)")
 
     @router.message(Command("status"))
     async def cmd_status(message: Message) -> None:
-        await send_status(message)
+        await send_status(message, message)
 
     @router.message(Command("traffic"))
     async def cmd_traffic(message: Message) -> None:
-        await send_traffic(message)
+        await send_traffic(message, message)
 
     # ---- Add account wizard (phase 2) ----
 
@@ -871,7 +1023,8 @@ def build_router(
         await state.clear()
         await cq.answer("Отменено")
         await cq.message.edit_text(
-            main_menu_text(storage, status), reply_markup=main_menu_kb(), parse_mode="HTML"
+            main_menu_text(storage, status, oid(cq)),
+            reply_markup=main_menu_kb(is_admin(cq)), parse_mode="HTML",
         )
 
     @router.message(AddAccount.waiting)
@@ -915,16 +1068,22 @@ def build_router(
 
         progress = await message.answer(f"⏳ Проверяю подключение ({len(creds)})…")
         pool = _build_pool(config, storage)
+        me = oid(message)
         added: list[str] = []
         updated: list[str] = []
         auth_fail: list[tuple[str, str]] = []
         unknown: list[str] = []
+        taken: list[str] = []
         for email, password in creds:
             guess = guess_imap(email)
             if not guess:
                 unknown.append(email)
                 continue
             host, port = guess
+            existing = storage.get_account(email)
+            if existing and existing.owner_id != me:
+                taken.append(email)  # globally unique: already worked by someone else
+                continue
             test_pool = [None] if host in set(config.defaults.direct_hosts or []) else pool
             ok, err, baseline = await asyncio.to_thread(
                 _test_login, host, port, email, password, test_pool
@@ -932,13 +1091,14 @@ def build_router(
             if not ok:
                 auth_fail.append((email, err))
                 continue
-            if storage.account_exists(email):
+            if existing:
                 storage.update_account(email, password, host, port)
                 if baseline:  # keep an existing watermark: it may have unprocessed mail
                     storage.set_baseline(email, *baseline, only_if_missing=True)
                 updated.append(email)
             else:
-                storage.add_account(email, password, host, port, config.defaults.delete_mode)
+                storage.add_account(email, password, host, port,
+                                    config.defaults.delete_mode, owner_id=me)
                 if baseline:
                     storage.set_baseline(email, *baseline)
                 added.append(email)
@@ -966,6 +1126,9 @@ def build_router(
                 "❓ <b>Неизвестный провайдер</b> (добавь хост вручную через /add): "
                 + ", ".join(esc(e) for e in unknown)
             )
+        if taken:
+            lines.append("🚫 <b>Уже в работе у другого пользователя:</b> "
+                         + ", ".join(esc(e) for e in taken))
         if bad_fmt:
             lines.append(f"⚠️ Пропущено нераспознанных строк: {bad_fmt}")
         if added or updated:
@@ -987,7 +1150,7 @@ def build_router(
     @router.callback_query(F.data == "menu:filters")
     async def cb_filters(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
-        text, kb = filters_view(storage)
+        text, kb = filters_view(storage, oid(cq))
         await cq.answer()
         await _safe_edit(cq, text, kb)
 
@@ -1006,12 +1169,13 @@ def build_router(
         if not name:
             await message.answer("Название пустое. Введи текст.")
             return
-        if storage.filter_name_exists(name):
+        me = oid(message)
+        if storage.filter_name_exists(name, owner_id=me):
             await message.answer("Фильтр с таким именем уже есть. Введи другое название.")
             return
-        fid = storage.create_filter(name)
+        fid = storage.create_filter(name, owner_id=me)
         await state.clear()
-        text, kb = filter_detail_view(storage, fid)
+        text, kb = filter_detail_view(storage, fid, me)
         await message.answer(
             f"✅ Фильтр создан. Добавь отправителей.\n\n{text}", reply_markup=kb, parse_mode="HTML"
         )
@@ -1020,10 +1184,10 @@ def build_router(
     async def cb_flt_open(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         fid = int(cq.data.split(":")[2])
-        v = filter_detail_view(storage, fid)
+        v = filter_detail_view(storage, fid, oid(cq))
         if not v:
             await cq.answer("Фильтр не найден", show_alert=True)
-            text, kb = filters_view(storage)
+            text, kb = filters_view(storage, oid(cq))
             await _safe_edit(cq, text, kb)
             return
         await cq.answer()
@@ -1032,6 +1196,9 @@ def build_router(
     @router.callback_query(F.data.startswith("flt:rename:"))
     async def cb_flt_rename(cq: CallbackQuery, state: FSMContext) -> None:
         fid = int(cq.data.split(":")[2])
+        if storage.filter_owner(fid) != oid(cq):
+            await cq.answer("Фильтр не найден", show_alert=True)
+            return
         await state.set_state(FilterFlow.rename)
         await state.update_data(fid=fid)
         await cq.answer()
@@ -1044,20 +1211,28 @@ def build_router(
         data = await state.get_data()
         fid = data.get("fid")
         name = (message.text or "").strip()
+        me = oid(message)
+        if storage.filter_owner(fid) != me:
+            await state.clear()
+            await message.answer("Фильтр не найден.")
+            return
         if not name:
             await message.answer("Пусто. Введи название.")
             return
-        if storage.filter_name_exists(name):
+        if storage.filter_name_exists(name, owner_id=me):
             await message.answer("Такое имя уже есть. Введи другое.")
             return
         storage.rename_filter(fid, name)
         await state.clear()
-        text, kb = filter_detail_view(storage, fid)
+        text, kb = filter_detail_view(storage, fid, me)
         await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     @router.callback_query(F.data.startswith("flt:addkw:"))
     async def cb_flt_addkw(cq: CallbackQuery, state: FSMContext) -> None:
         fid = int(cq.data.split(":")[2])
+        if storage.filter_owner(fid) != oid(cq):
+            await cq.answer("Фильтр не найден", show_alert=True)
+            return
         await state.set_state(FilterFlow.add_senders)
         await state.update_data(fid=fid)
         await cq.answer()
@@ -1071,10 +1246,15 @@ def build_router(
     async def flt_addkw(message: Message, state: FSMContext) -> None:
         data = await state.get_data()
         fid = data.get("fid")
+        me = oid(message)
+        if storage.filter_owner(fid) != me:
+            await state.clear()
+            await message.answer("Фильтр не найден.")
+            return
         pats = _split_patterns(message.text or "")
         added_n = sum(1 for p in pats if storage.add_filter_sender(fid, p))
         await state.clear()
-        text, kb = filter_detail_view(storage, fid)
+        text, kb = filter_detail_view(storage, fid, me)
         head = (
             f"➕ Добавлено слов: {added_n}\n\n"
             if added_n
@@ -1085,7 +1265,7 @@ def build_router(
     @router.callback_query(F.data.startswith("flt:delkw:"))
     async def cb_flt_delkw(cq: CallbackQuery) -> None:
         fid = int(cq.data.split(":")[2])
-        v = filter_delkw_view(storage, fid)
+        v = filter_delkw_view(storage, fid, oid(cq))
         if not v:
             await cq.answer("Фильтр не найден", show_alert=True)
             return
@@ -1097,10 +1277,10 @@ def build_router(
         _, _, fid_s, idx_s = cq.data.split(":")
         fid, idx = int(fid_s), int(idx_s)
         f = storage.get_filter(fid)
-        if f and 0 <= idx < len(f["senders"]):
+        if f and f["owner_id"] == oid(cq) and 0 <= idx < len(f["senders"]):
             storage.remove_filter_sender(fid, f["senders"][idx])
         await cq.answer("Удалено")
-        v = filter_delkw_view(storage, fid)
+        v = filter_delkw_view(storage, fid, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
@@ -1108,7 +1288,7 @@ def build_router(
     async def cb_flt_del(cq: CallbackQuery) -> None:
         fid = int(cq.data.split(":")[2])
         f = storage.get_filter(fid)
-        if not f:
+        if not f or f["owner_id"] != oid(cq):
             await cq.answer("Фильтр не найден", show_alert=True)
             return
         kb = InlineKeyboardMarkup(
@@ -1128,9 +1308,10 @@ def build_router(
     @router.callback_query(F.data.startswith("flt:delyes:"))
     async def cb_flt_delyes(cq: CallbackQuery) -> None:
         fid = int(cq.data.split(":")[2])
-        storage.delete_filter(fid)
+        if storage.filter_owner(fid) == oid(cq):
+            storage.delete_filter(fid)
         await cq.answer("Фильтр удалён")
-        text, kb = filters_view(storage)
+        text, kb = filters_view(storage, oid(cq))
         await _safe_edit(cq, text, kb)
 
     # ---- Assign filter to just-added mailboxes (end of add wizard) ----
@@ -1142,17 +1323,23 @@ def build_router(
         if not emails:
             await cq.answer("Нет ящиков для настройки", show_alert=True)
             return
-        text, kb = assign_picker(storage, emails)
+        text, kb = assign_picker(storage, emails, oid(cq))
         await cq.answer()
         await _safe_edit(cq, text, kb)
 
     @router.callback_query(F.data.startswith("asg:set:"))
     async def cb_asg_set(cq: CallbackQuery, state: FSMContext) -> None:
         fid = int(cq.data.split(":")[2])
+        me = oid(cq)
+        if fid and storage.filter_owner(fid) != me:
+            await cq.answer("Фильтр не найден", show_alert=True)
+            return
         data = await state.get_data()
         emails = data.get("emails") or []
         for e in emails:
-            storage.assign_filter(e, fid or None)
+            a = storage.get_account(e)
+            if a and a.owner_id == me:
+                storage.assign_filter(e, fid or None)
         kick()  # filter chosen -> start watching with it right away
         await state.set_state(AssignFlow.senders)
         kb = InlineKeyboardMarkup(
@@ -1170,14 +1357,18 @@ def build_router(
     async def asg_senders(message: Message, state: FSMContext) -> None:
         data = await state.get_data()
         emails = data.get("emails") or []
+        me = oid(message)
         pats = _split_patterns(message.text or "")
         for e in emails:
+            a = storage.get_account(e)
+            if not (a and a.owner_id == me):
+                continue
             for p in pats:
                 storage.add_keyword(e, p)
         await state.clear()
         await message.answer(
             f"✅ Всё настроено — ловлю письма. Доп. слов добавлено: {len(pats)}.",
-            reply_markup=main_menu_kb(), parse_mode="HTML",
+            reply_markup=main_menu_kb(is_admin(message)), parse_mode="HTML",
         )
 
     @router.callback_query(F.data == "asg:skip")
@@ -1185,14 +1376,14 @@ def build_router(
         await state.clear()
         kick()
         await cq.answer()
-        await _safe_edit(cq, "✅ Готово — ящики в работе.", main_menu_kb())
+        await _safe_edit(cq, "✅ Готово — ящики в работе.", main_menu_kb(is_admin(cq)))
 
     # ---- Accounts section (phase 4) ----
 
     @router.callback_query(F.data == "menu:accounts")
     async def cb_accounts(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
-        text, kb = accounts_view(storage)
+        text, kb = accounts_view(storage, oid(cq))
         await cq.answer()
         await _safe_edit(cq, text, kb)
 
@@ -1200,10 +1391,10 @@ def build_router(
     async def cb_acc_open(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         acc_id = int(cq.data.split(":")[2])
-        v = account_detail_view(storage, acc_id, status)
+        v = account_detail_view(storage, acc_id, status, oid(cq))
         if not v:
             await cq.answer("Ящик не найден", show_alert=True)
-            text, kb = accounts_view(storage)
+            text, kb = accounts_view(storage, oid(cq))
             await _safe_edit(cq, text, kb)
             return
         await cq.answer()
@@ -1212,41 +1403,41 @@ def build_router(
     @router.callback_query(F.data.startswith("acc:mode:"))
     async def cb_acc_mode(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
         nxt = {"permanent": "trash", "trash": "off", "off": "permanent"}.get(a.delete_mode, "trash")
         storage.set_delete_mode(a.email, nxt)
         await cq.answer(f"Режим: {_MODE_NAMES.get(nxt, nxt)}")
-        v = account_detail_view(storage, acc_id, status)
+        v = account_detail_view(storage, acc_id, status, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
     @router.callback_query(F.data.startswith("acc:toggle:"))
     async def cb_acc_toggle(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
         storage.set_enabled(a.email, not a.enabled)
         kick()
         await cq.answer("Включён" if not a.enabled else "Выключен")
-        v = account_detail_view(storage, acc_id, status)
+        v = account_detail_view(storage, acc_id, status, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
     @router.callback_query(F.data.startswith("acc:filter:"))
     async def cb_acc_filter(cq: CallbackQuery, state: FSMContext) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
         await state.set_state(AssignFlow.pick)
         await state.update_data(emails=[a.email])
-        text, kb = assign_picker(storage, [a.email])
+        text, kb = assign_picker(storage, [a.email], oid(cq))
         await cq.answer()
         await _safe_edit(cq, text, kb)
 
@@ -1254,7 +1445,7 @@ def build_router(
     async def cb_acc_proxy(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         acc_id = int(cq.data.split(":")[2])
-        v = account_proxy_view(storage, config, acc_id)
+        v = account_proxy_view(storage, config, acc_id, oid(cq))
         if not v:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1264,13 +1455,13 @@ def build_router(
     @router.callback_query(F.data.startswith("acc:pxauto:"))
     async def cb_acc_pxauto(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
         storage.set_account_proxy(a.email, "")
         await cq.answer("Авто (общий пул)")
-        v = account_detail_view(storage, acc_id, status)
+        v = account_detail_view(storage, acc_id, status, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
@@ -1278,7 +1469,7 @@ def build_router(
     async def cb_acc_px(cq: CallbackQuery) -> None:
         _, _, acc_id_s, idx_s = cq.data.split(":")
         acc_id, i = int(acc_id_s), int(idx_s)
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1288,14 +1479,14 @@ def build_router(
             return
         storage.set_account_proxy(a.email, choices[i]["line"])
         await cq.answer(f"IP: {choices[i]['label']}")
-        v = account_detail_view(storage, acc_id, status)
+        v = account_detail_view(storage, acc_id, status, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
     @router.callback_query(F.data.startswith("acc:pxpaste:"))
     async def cb_acc_pxpaste(cq: CallbackQuery, state: FSMContext) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1318,7 +1509,7 @@ def build_router(
             await message.delete()  # may hold proxy credentials
         except Exception:
             pass
-        a = storage.get_account_by_id(acc_id) if acc_id else None
+        a = _owned_account(storage, acc_id, oid(message)) if acc_id else None
         if not a:
             await state.clear()
             await message.answer("Ящик не найден.")
@@ -1332,7 +1523,7 @@ def build_router(
             return
         storage.set_account_proxy(a.email, line)
         await state.clear()
-        v = account_detail_view(storage, acc_id, status)
+        v = account_detail_view(storage, acc_id, status, oid(message))
         if v:
             await message.answer(
                 f"✅ IP назначен: {html.escape(_proxy_short(line))}\n\n{v[0]}",
@@ -1343,7 +1534,7 @@ def build_router(
     async def cb_acc_delkw(cq: CallbackQuery) -> None:
         await cq.answer()
         acc_id = int(cq.data.split(":")[2])
-        v = account_delkw_view(storage, acc_id)
+        v = account_delkw_view(storage, acc_id, oid(cq))
         if not v:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1353,18 +1544,18 @@ def build_router(
     async def cb_acc_rmkw(cq: CallbackQuery) -> None:
         _, _, acc_id_s, idx_s = cq.data.split(":")
         acc_id, idx = int(acc_id_s), int(idx_s)
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if a and 0 <= idx < len(a.keywords):
             storage.remove_keyword(a.email, a.keywords[idx])
         await cq.answer("Убрано (применится после рестарта ящика)")
-        v = account_delkw_view(storage, acc_id)
+        v = account_delkw_view(storage, acc_id, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
     @router.callback_query(F.data.startswith("acc:del:"))
     async def cb_acc_del(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1385,12 +1576,12 @@ def build_router(
     @router.callback_query(F.data.startswith("acc:delyes:"))
     async def cb_acc_delyes(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if a:
             storage.archive_account(a.email)
             kick()
         await cq.answer("Ящик в архиве")
-        text, kb = accounts_view(storage)
+        text, kb = accounts_view(storage, oid(cq))
         await _safe_edit(cq, text, kb)
 
     # ---- View emails (phase 5) ----
@@ -1415,7 +1606,7 @@ def build_router(
     @router.callback_query(F.data.startswith("acc:emails:"))
     async def cb_acc_emails(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        v = emails_view(storage, acc_id, 0)
+        v = emails_view(storage, acc_id, 0, oid(cq))
         if not v:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1425,7 +1616,7 @@ def build_router(
     @router.callback_query(F.data.startswith("eml:list:"))
     async def cb_eml_list(cq: CallbackQuery) -> None:
         _, _, acc_id_s, page_s = cq.data.split(":")
-        v = emails_view(storage, int(acc_id_s), int(page_s))
+        v = emails_view(storage, int(acc_id_s), int(page_s), oid(cq))
         if not v:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1437,6 +1628,11 @@ def build_router(
         eid = int(cq.data.split(":")[2])
         e = storage.get_email(eid)
         if not e:
+            await cq.answer("Письмо не найдено", show_alert=True)
+            return
+        # Only the owner (or an admin) may open a stored email. owner_tg on the row is
+        # the recipient the worker delivered to; a guessed id from another chat won't open.
+        if not is_admin(cq) and (e["owner_tg"] or 0) != cq.from_user.id:
             await cq.answer("Письмо не найдено", show_alert=True)
             return
         path = e["html_path"]
@@ -1452,7 +1648,7 @@ def build_router(
     @router.callback_query(F.data.startswith("eml:all:"))
     async def cb_eml_all(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1476,7 +1672,7 @@ def build_router(
     @router.callback_query(F.data.startswith("eml:allyes:"))
     async def cb_eml_allyes(cq: CallbackQuery) -> None:
         acc_id = int(cq.data.split(":")[2])
-        a = storage.get_account_by_id(acc_id)
+        a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
@@ -1489,29 +1685,30 @@ def build_router(
     async def cb_home(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
         await cq.answer()
-        text = main_menu_text(storage, status)
+        text = main_menu_text(storage, status, oid(cq))
+        kb = main_menu_kb(is_admin(cq))
         try:
-            await cq.message.edit_text(text, reply_markup=main_menu_kb(), parse_mode="HTML")
+            await cq.message.edit_text(text, reply_markup=kb, parse_mode="HTML")
         except Exception as e:
             if "not modified" not in str(e).lower():
-                await cq.message.answer(text, reply_markup=main_menu_kb(), parse_mode="HTML")
+                await cq.message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     # ---- Archive section (phase 6) ----
 
     @router.callback_query(F.data == "menu:archive")
     async def cb_archive(cq: CallbackQuery, state: FSMContext) -> None:
         await state.clear()
-        text, kb = archive_view(storage)
+        text, kb = archive_view(storage, oid(cq))
         await cq.answer()
         await _safe_edit(cq, text, kb)
 
     @router.callback_query(F.data.startswith("arc:open:"))
     async def cb_arc_open(cq: CallbackQuery) -> None:
         arc_id = int(cq.data.split(":")[2])
-        v = archive_detail_view(storage, arc_id)
+        v = archive_detail_view(storage, arc_id, oid(cq))
         if not v:
             await cq.answer("Запись не найдена", show_alert=True)
-            text, kb = archive_view(storage)
+            text, kb = archive_view(storage, oid(cq))
             await _safe_edit(cq, text, kb)
             return
         await cq.answer()
@@ -1520,20 +1717,24 @@ def build_router(
     @router.callback_query(F.data.startswith("arc:restore:"))
     async def cb_arc_restore(cq: CallbackQuery) -> None:
         arc_id = int(cq.data.split(":")[2])
+        it = storage.get_archived(arc_id)
+        if not it or (it["owner_id"] or 0) != oid(cq):
+            await cq.answer("Запись не найдена", show_alert=True)
+            return
         ok, info = storage.restore_account(arc_id)
         if not ok:
             await cq.answer(f"Не удалось: {info}", show_alert=True)
             return
         kick()
         await cq.answer("Восстановлено")
-        text, kb = accounts_view(storage)
+        text, kb = accounts_view(storage, oid(cq))
         await _safe_edit(cq, f"♻️ Восстановлено: <b>{html.escape(info)}</b>\n\n{text}", kb)
 
     @router.callback_query(F.data.startswith("arc:del:"))
     async def cb_arc_del(cq: CallbackQuery) -> None:
         arc_id = int(cq.data.split(":")[2])
         it = storage.get_archived(arc_id)
-        if not it:
+        if not it or (it["owner_id"] or 0) != oid(cq):
             await cq.answer("Запись не найдена", show_alert=True)
             return
         kb = InlineKeyboardMarkup(
@@ -1553,9 +1754,133 @@ def build_router(
     @router.callback_query(F.data.startswith("arc:delyes:"))
     async def cb_arc_delyes(cq: CallbackQuery) -> None:
         arc_id = int(cq.data.split(":")[2])
-        storage.delete_archived(arc_id)
+        it = storage.get_archived(arc_id)
+        if it and (it["owner_id"] or 0) == oid(cq):
+            storage.delete_archived(arc_id)
         await cq.answer("Удалено навсегда")
-        text, kb = archive_view(storage)
+        text, kb = archive_view(storage, oid(cq))
+        await _safe_edit(cq, text, kb)
+
+    # ---- Admin panel (admins only) ----
+
+    async def _guard_admin(cq: CallbackQuery) -> bool:
+        if is_admin(cq):
+            return True
+        await cq.answer("Недоступно", show_alert=True)
+        return False
+
+    @router.callback_query(F.data == "adm:home")
+    async def cb_adm_home(cq: CallbackQuery, state: FSMContext) -> None:
+        if not await _guard_admin(cq):
+            return
+        await state.clear()
+        text, kb = admin_home_view(storage)
+        await cq.answer()
+        await _safe_edit(cq, text, kb)
+
+    @router.callback_query(F.data.startswith("adm:user:"))
+    async def cb_adm_user(cq: CallbackQuery) -> None:
+        if not await _guard_admin(cq):
+            return
+        uid = int(cq.data.split(":")[2])
+        v = admin_user_view(storage, uid, status)
+        if not v:
+            await cq.answer("Партнёр не найден", show_alert=True)
+            text, kb = admin_home_view(storage)
+            await _safe_edit(cq, text, kb)
+            return
+        await cq.answer()
+        await _safe_edit(cq, v[0], v[1])
+
+    async def _approve(cq: CallbackQuery, uid: int) -> None:
+        u = storage.get_user_by_id(uid)
+        if not u or u["role"] == "admin":
+            await cq.answer("Партнёр не найден", show_alert=True)
+            return
+        storage.set_user_status(uid, "active")
+        try:  # tell the partner they're in
+            await cq.bot.send_message(
+                u["tg_id"],
+                "✅ Доступ открыт! Нажми /start — откроется меню, добавляй свои почты.",
+            )
+        except Exception as e:  # noqa: BLE001
+            log.warning("approve notify to %s failed: %s", u["tg_id"], e)
+
+    @router.callback_query(F.data.startswith("adm:approve:"))
+    async def cb_adm_approve(cq: CallbackQuery) -> None:
+        if not await _guard_admin(cq):
+            return
+        await _approve(cq, int(cq.data.split(":")[2]))
+        await cq.answer("Одобрено")
+        text, kb = admin_home_view(storage)
+        await _safe_edit(cq, text, kb)
+
+    @router.callback_query(F.data.startswith("adm:reject:"))
+    async def cb_adm_reject(cq: CallbackQuery) -> None:
+        if not await _guard_admin(cq):
+            return
+        storage.delete_user(int(cq.data.split(":")[2]))
+        await cq.answer("Заявка отклонена")
+        text, kb = admin_home_view(storage)
+        await _safe_edit(cq, text, kb)
+
+    @router.callback_query(F.data.startswith("adm:block:"))
+    async def cb_adm_block(cq: CallbackQuery) -> None:
+        if not await _guard_admin(cq):
+            return
+        uid = int(cq.data.split(":")[2])
+        u = storage.get_user_by_id(uid)
+        if u and u["role"] != "admin":
+            storage.set_user_status(uid, "blocked")
+        await cq.answer("Заблокирован")
+        v = admin_user_view(storage, uid, status)
+        if v:
+            await _safe_edit(cq, v[0], v[1])
+
+    @router.callback_query(F.data.startswith("adm:unblock:"))
+    async def cb_adm_unblock(cq: CallbackQuery) -> None:
+        if not await _guard_admin(cq):
+            return
+        uid = int(cq.data.split(":")[2])
+        u = storage.get_user_by_id(uid)
+        if u and u["role"] != "admin":
+            storage.set_user_status(uid, "active")
+        await cq.answer("Разблокирован")
+        v = admin_user_view(storage, uid, status)
+        if v:
+            await _safe_edit(cq, v[0], v[1])
+
+    @router.callback_query(F.data.startswith("adm:del:"))
+    async def cb_adm_del(cq: CallbackQuery) -> None:
+        if not await _guard_admin(cq):
+            return
+        uid = int(cq.data.split(":")[2])
+        u = storage.get_user_by_id(uid)
+        if not u or u["role"] == "admin":
+            await cq.answer("Партнёр не найден", show_alert=True)
+            return
+        n = storage.count_accounts(uid)
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🗑 Да, удалить", callback_data=f"adm:delyes:{uid}")],
+            [InlineKeyboardButton(text="⬅ Отмена", callback_data=f"adm:user:{uid}")],
+        ])
+        await cq.answer()
+        await _safe_edit(
+            cq,
+            f"Удалить партнёра <b>{html.escape(_user_label(u))}</b>?\n"
+            f"Его почты ({n} шт.), фильтры, архив и вся история будут удалены безвозвратно, "
+            f"и он потеряет доступ к боту.",
+            kb,
+        )
+
+    @router.callback_query(F.data.startswith("adm:delyes:"))
+    async def cb_adm_delyes(cq: CallbackQuery) -> None:
+        if not await _guard_admin(cq):
+            return
+        storage.delete_user(int(cq.data.split(":")[2]))
+        kick()  # their mailboxes are gone -> worker drops the tasks
+        await cq.answer("Партнёр удалён")
+        text, kb = admin_home_view(storage)
         await _safe_edit(cq, text, kb)
 
     # Any non-command message opens the main page. Registered LAST so it only
@@ -1564,14 +1889,14 @@ def build_router(
     async def any_message(message: Message, state: FSMContext) -> None:
         await state.clear()
         text = (message.text or "").strip()
-        # Typing a mailbox address (or part of it) searches the base and opens its emails.
+        # Typing a mailbox address (or part of it) searches YOUR mailboxes and opens them.
         if len(text) >= 3:
             low = text.lower()
-            accs = storage.get_accounts()
+            accs = storage.get_accounts(owner_id=oid(message))
             exact = [a for a in accs if a.email.lower() == low]
             matches = exact or [a for a in accs if low in a.email.lower()]
             if len(matches) == 1:
-                v = emails_view(storage, matches[0].id, 0)
+                v = emails_view(storage, matches[0].id, 0, oid(message))
                 if v:
                     await message.answer(v[0], reply_markup=v[1], parse_mode="HTML")
                     return
@@ -1586,6 +1911,54 @@ def build_router(
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML",
                 )
                 return
-        await show_main(message)
+        await show_main(message, message)
 
     return router
+
+
+def build_gate_router(storage: Storage, config: Config) -> Router:
+    """Catches everyone the main router's ActiveUser filter rejected: unknown users
+    (register a pending request + ping the admins), pending users (ask them to wait) and
+    blocked users (told no). Included AFTER the main router, so active users never reach
+    it. This is the 'approval' access model: the bot link is public, access is not."""
+    gate = Router()
+    admin_ids = list(config.telegram.admin_ids)
+
+    async def handle(event, bot: Bot) -> None:
+        u = event.from_user
+        row = storage.get_user(u.id)
+        if row and row["status"] == "blocked":
+            await bot.send_message(u.id, "⛔ Доступ закрыт.")
+            return
+        if row and row["status"] == "pending":
+            await bot.send_message(u.id, "⏳ Заявка на рассмотрении. Жди одобрения админа.")
+            return
+        # brand-new user -> create a pending request and notify every admin
+        name = u.username and f"@{u.username}" or (u.full_name or "")
+        storage.create_pending_user(u.id, name)
+        await bot.send_message(
+            u.id,
+            "👋 Привет! Заявка на доступ отправлена. Как только админ одобрит — "
+            "нажми /start, и откроется меню.",
+        )
+        who = html.escape(name or f"id {u.id}")
+        for admin_tg in admin_ids:
+            try:
+                await bot.send_message(
+                    admin_tg,
+                    f"🆕 Новая заявка на доступ: <b>{who}</b> (id {u.id}).\n"
+                    f"Открой «👑 Партнёры», чтобы одобрить.",
+                    parse_mode="HTML",
+                )
+            except Exception as e:  # noqa: BLE001
+                log.warning("pending notify to admin %s failed: %s", admin_tg, e)
+
+    @gate.message()
+    async def gate_message(message: Message, bot: Bot) -> None:
+        await handle(message, bot)
+
+    @gate.callback_query()
+    async def gate_callback(cq: CallbackQuery) -> None:
+        await cq.answer("Нет доступа. Нажми /start и жди одобрения.", show_alert=True)
+
+    return gate

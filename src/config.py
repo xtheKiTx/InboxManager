@@ -11,6 +11,12 @@ class TelegramConfig:
     bot_token: str
     allowed_user_ids: list[int] = field(default_factory=list)
 
+    @property
+    def admin_ids(self) -> list[int]:
+        """The ids in config are the bot's admins. Partners are granted at runtime via
+        the approval flow and live in the DB, not here."""
+        return list(self.allowed_user_ids)
+
 
 @dataclass
 class Defaults:

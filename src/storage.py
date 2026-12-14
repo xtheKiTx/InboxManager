@@ -49,6 +49,8 @@ class Account:
     filter_id: int | None = None
     filter_name: str | None = None
     filter_senders: list[str] = field(default_factory=list)
+    owner_id: int = 0                      # users.id of the mailbox owner (0 = unassigned)
+    owner_tg: int = 0                      # owner's Telegram id — where notices are sent
 
     @property
     def match_patterns(self) -> list[str]:
@@ -62,6 +64,15 @@ class Account:
 
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id       INTEGER UNIQUE NOT NULL,
+    role        TEXT NOT NULL DEFAULT 'partner',   -- 'admin' | 'partner'
+    status      TEXT NOT NULL DEFAULT 'pending',   -- 'pending' | 'active' | 'blocked'
+    name        TEXT NOT NULL DEFAULT '',
+    created_at  INTEGER NOT NULL DEFAULT 0,
+    approved_at INTEGER
+);
 CREATE TABLE IF NOT EXISTS accounts (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     email        TEXT UNIQUE NOT NULL,
@@ -71,7 +82,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     enabled      INTEGER NOT NULL DEFAULT 1,
     delete_mode  TEXT NOT NULL DEFAULT 'trash',
     label        TEXT NOT NULL DEFAULT '',
-    proxy        TEXT NOT NULL DEFAULT ''
+    proxy        TEXT NOT NULL DEFAULT '',
+    owner_id     INTEGER
 );
 CREATE TABLE IF NOT EXISTS keywords (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,8 +113,9 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS filters (
-    id   INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT UNIQUE NOT NULL
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    name     TEXT NOT NULL,
+    owner_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS filter_senders (
     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,14 +131,16 @@ CREATE TABLE IF NOT EXISTS emails (
     date_str    TEXT NOT NULL DEFAULT '',
     html_path   TEXT NOT NULL DEFAULT '',
     received_at INTEGER NOT NULL,
-    sent        INTEGER NOT NULL DEFAULT 0
+    sent        INTEGER NOT NULL DEFAULT 0,
+    owner_tg    INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_emails_email ON emails(email, received_at);
 CREATE TABLE IF NOT EXISTS archived_accounts (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     email       TEXT NOT NULL,
     snapshot    TEXT NOT NULL,
-    archived_at INTEGER NOT NULL
+    archived_at INTEGER NOT NULL,
+    owner_id    INTEGER
 );
 """
 
@@ -160,6 +175,163 @@ class Storage:
             self._conn.execute("UPDATE emails SET sent = 1")
             self._conn.commit()
 
+        # ---- multi-tenant: owner columns + per-owner filters ----
+        # accounts.owner_id / archived_accounts.owner_id stay NULL until ensure_admin()
+        # claims the orphans for the primary admin, so a single-user DB simply becomes
+        # that admin's. emails.owner_tg routes a notice to the owner; legacy rows (0)
+        # fall back to the admin ids in the worker.
+        if "owner_id" not in cols:
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN owner_id INTEGER")
+            self._conn.commit()
+        if "owner_tg" not in ecols:
+            self._conn.execute("ALTER TABLE emails ADD COLUMN owner_tg INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
+        acols = [r["name"] for r in self._conn.execute("PRAGMA table_info(archived_accounts)")]
+        if "owner_id" not in acols:
+            self._conn.execute("ALTER TABLE archived_accounts ADD COLUMN owner_id INTEGER")
+            self._conn.commit()
+
+        # filters used to be UNIQUE(name) and global. Rebuild once to add owner_id and
+        # drop the global-name constraint, so two partners may each have a "Клиенты".
+        # Ids are preserved, so filter_senders.filter_id stays valid; FK enforcement is
+        # off only for the table swap (standard SQLite rebuild).
+        fcols = [r["name"] for r in self._conn.execute("PRAGMA table_info(filters)")]
+        if "owner_id" not in fcols:
+            self._conn.commit()
+            self._conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                self._conn.executescript(
+                    """
+                    CREATE TABLE filters__new (
+                        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name     TEXT NOT NULL,
+                        owner_id INTEGER
+                    );
+                    INSERT INTO filters__new (id, name, owner_id)
+                        SELECT id, name, NULL FROM filters;
+                    DROP TABLE filters;
+                    ALTER TABLE filters__new RENAME TO filters;
+                    """
+                )
+                self._conn.commit()
+            finally:
+                self._conn.execute("PRAGMA foreign_keys=ON")
+
+    # ---- users (admins + partners) -------------------------------------
+    @staticmethod
+    def _user_dict(r: sqlite3.Row) -> dict:
+        return {
+            "id": r["id"], "tg_id": r["tg_id"], "role": r["role"],
+            "status": r["status"], "name": r["name"],
+            "created_at": r["created_at"], "approved_at": r["approved_at"],
+        }
+
+    def ensure_admin(self, tg_id: int, name: str = "", claim_orphans: bool = False) -> int:
+        """Make sure this Telegram id is an active admin, and return its users.id.
+        For the primary admin (claim_orphans=True) any mailbox/filter left ownerless by
+        the migration becomes theirs, so a previously single-user bot keeps working."""
+        now = int(datetime.now().timestamp())
+        row = self._conn.execute("SELECT * FROM users WHERE tg_id = ?", (int(tg_id),)).fetchone()
+        if row:
+            self._conn.execute(
+                "UPDATE users SET role='admin', status='active', approved_at=COALESCE(approved_at, ?) "
+                "WHERE tg_id = ?",
+                (now, int(tg_id)),
+            )
+            uid = row["id"]
+        else:
+            cur = self._conn.execute(
+                "INSERT INTO users (tg_id, role, status, name, created_at, approved_at) "
+                "VALUES (?, 'admin', 'active', ?, ?, ?)",
+                (int(tg_id), name or "", now, now),
+            )
+            uid = int(cur.lastrowid)
+        if claim_orphans:
+            self._conn.execute("UPDATE accounts SET owner_id = ? WHERE owner_id IS NULL", (uid,))
+            self._conn.execute("UPDATE filters SET owner_id = ? WHERE owner_id IS NULL", (uid,))
+            self._conn.execute(
+                "UPDATE archived_accounts SET owner_id = ? WHERE owner_id IS NULL", (uid,)
+            )
+            self._conn.execute(
+                "UPDATE emails SET owner_tg = ? WHERE owner_tg = 0", (int(tg_id),)
+            )
+        self._conn.commit()
+        return uid
+
+    def get_user(self, tg_id: int) -> dict | None:
+        r = self._conn.execute("SELECT * FROM users WHERE tg_id = ?", (int(tg_id),)).fetchone()
+        return self._user_dict(r) if r else None
+
+    def get_user_by_id(self, uid: int) -> dict | None:
+        r = self._conn.execute("SELECT * FROM users WHERE id = ?", (int(uid),)).fetchone()
+        return self._user_dict(r) if r else None
+
+    def create_pending_user(self, tg_id: int, name: str = "") -> dict:
+        """Register a brand-new user as a pending partner request. If the id already
+        exists (any status), returns it unchanged — a repeat /start never resets state."""
+        now = int(datetime.now().timestamp())
+        self._conn.execute(
+            "INSERT OR IGNORE INTO users (tg_id, role, status, name, created_at) "
+            "VALUES (?, 'partner', 'pending', ?, ?)",
+            (int(tg_id), name or "", now),
+        )
+        # keep the display name fresh even on a repeat start
+        if name:
+            self._conn.execute(
+                "UPDATE users SET name = ? WHERE tg_id = ? AND name = ''", (name, int(tg_id))
+            )
+        self._conn.commit()
+        return self.get_user(tg_id)
+
+    def set_user_status(self, uid: int, status: str) -> bool:
+        if status not in ("pending", "active", "blocked"):
+            raise ValueError("bad status")
+        approved = int(datetime.now().timestamp()) if status == "active" else None
+        cur = self._conn.execute(
+            "UPDATE users SET status = ?, approved_at = COALESCE(?, approved_at) WHERE id = ?",
+            (status, approved, int(uid)),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def list_users(self, role: str | None = None, status: str | None = None) -> list[dict]:
+        q = "SELECT * FROM users"
+        where, vals = [], []
+        if role:
+            where.append("role = ?"); vals.append(role)
+        if status:
+            where.append("status = ?"); vals.append(status)
+        if where:
+            q += " WHERE " + " AND ".join(where)
+        q += " ORDER BY status, created_at"
+        return [self._user_dict(r) for r in self._conn.execute(q, vals).fetchall()]
+
+    def delete_user(self, uid: int) -> bool:
+        """Remove a partner and everything they owned: mailboxes (+ their mail history,
+        baselines), filters and archive entries. Admins cannot be deleted this way."""
+        r = self._conn.execute("SELECT role FROM users WHERE id = ?", (int(uid),)).fetchone()
+        if not r or r["role"] == "admin":
+            return False
+        emails = [
+            x["email"] for x in self._conn.execute(
+                "SELECT email FROM accounts WHERE owner_id = ?", (int(uid),)
+            ).fetchall()
+        ]
+        for email in emails:
+            self.delete_emails_for(email)
+            self._clear_baselines(email)
+        self._conn.execute("DELETE FROM accounts WHERE owner_id = ?", (int(uid),))
+        self._conn.execute("DELETE FROM filters WHERE owner_id = ?", (int(uid),))
+        self._conn.execute("DELETE FROM archived_accounts WHERE owner_id = ?", (int(uid),))
+        self._conn.execute("DELETE FROM users WHERE id = ?", (int(uid),))
+        self._conn.commit()
+        return True
+
+    def count_accounts(self, owner_id: int) -> int:
+        return self._conn.execute(
+            "SELECT COUNT(*) c FROM accounts WHERE owner_id = ?", (int(owner_id),)
+        ).fetchone()["c"]
+
     # ---- accounts -------------------------------------------------------
     def add_account(
         self,
@@ -169,11 +341,13 @@ class Storage:
         imap_port: int = 993,
         delete_mode: str = "trash",
         label: str = "",
+        owner_id: int | None = None,
     ) -> None:
         self._conn.execute(
-            "INSERT INTO accounts (email, password_enc, imap_host, imap_port, delete_mode, label) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (email, self.cipher.encrypt(password), imap_host, imap_port, delete_mode, label),
+            "INSERT INTO accounts (email, password_enc, imap_host, imap_port, delete_mode, "
+            "label, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (email, self.cipher.encrypt(password), imap_host, imap_port, delete_mode, label,
+             int(owner_id) if owner_id else None),
         )
         self._clear_baselines(email)  # leftovers of an earlier, deleted incarnation
         self._conn.commit()
@@ -268,11 +442,20 @@ class Storage:
         self._conn.commit()
         return cur.rowcount > 0
 
-    def get_accounts(self, only_enabled: bool = False) -> list[Account]:
+    def get_accounts(
+        self, only_enabled: bool = False, owner_id: int | None = None
+    ) -> list[Account]:
+        """All mailboxes, or just one owner's. The worker calls with owner_id=None (it
+        watches everyone); the bot always scopes to the acting user."""
         q = "SELECT * FROM accounts"
+        where, vals = [], []
         if only_enabled:
-            q += " WHERE enabled = 1"
-        rows = self._conn.execute(q).fetchall()
+            where.append("enabled = 1")
+        if owner_id is not None:
+            where.append("owner_id = ?"); vals.append(int(owner_id))
+        if where:
+            q += " WHERE " + " AND ".join(where)
+        rows = self._conn.execute(q, vals).fetchall()
         return [self._row_to_account(r) for r in rows]
 
     def get_account(self, email: str) -> Account | None:
@@ -296,6 +479,14 @@ class Storage:
         ]
         keys = r.keys()
         proxy = r["proxy"] if "proxy" in keys else ""
+        owner_id = (r["owner_id"] if "owner_id" in keys else None) or 0
+        owner_tg = 0
+        if owner_id:
+            urow = self._conn.execute(
+                "SELECT tg_id FROM users WHERE id = ?", (owner_id,)
+            ).fetchone()
+            if urow:
+                owner_tg = urow["tg_id"]
         fid = r["filter_id"] if "filter_id" in keys else None
         fname = None
         fsenders: list[str] = []
@@ -325,11 +516,16 @@ class Storage:
             filter_id=fid,
             filter_name=fname,
             filter_senders=fsenders,
+            owner_id=owner_id,
+            owner_tg=owner_tg,
         )
 
-    # ---- filters (named sender sets) ------------------------------------
-    def create_filter(self, name: str) -> int:
-        cur = self._conn.execute("INSERT INTO filters (name) VALUES (?)", (name.strip(),))
+    # ---- filters (named sender sets, per owner) -------------------------
+    def create_filter(self, name: str, owner_id: int | None = None) -> int:
+        cur = self._conn.execute(
+            "INSERT INTO filters (name, owner_id) VALUES (?, ?)",
+            (name.strip(), int(owner_id) if owner_id else None),
+        )
         self._conn.commit()
         return int(cur.lastrowid)
 
@@ -348,13 +544,18 @@ class Storage:
         self._conn.commit()
         return cur.rowcount > 0
 
-    def filter_name_exists(self, name: str) -> bool:
-        return (
-            self._conn.execute(
-                "SELECT 1 FROM filters WHERE lower(name) = lower(?)", (name.strip(),)
-            ).fetchone()
-            is not None
-        )
+    def filter_name_exists(self, name: str, owner_id: int | None = None) -> bool:
+        q = "SELECT 1 FROM filters WHERE lower(name) = lower(?)"
+        vals: list[object] = [name.strip()]
+        if owner_id is not None:
+            q += " AND owner_id = ?"; vals.append(int(owner_id))
+        return self._conn.execute(q, vals).fetchone() is not None
+
+    def filter_owner(self, filter_id: int) -> int | None:
+        r = self._conn.execute(
+            "SELECT owner_id FROM filters WHERE id = ?", (int(filter_id),)
+        ).fetchone()
+        return (r["owner_id"] if r else None) or None
 
     def get_filter(self, filter_id: int) -> dict | None:
         r = self._conn.execute(
@@ -372,10 +573,20 @@ class Storage:
         used = self._conn.execute(
             "SELECT COUNT(*) c FROM accounts WHERE filter_id = ?", (int(filter_id),)
         ).fetchone()["c"]
-        return {"id": r["id"], "name": r["name"], "senders": senders, "used_by": used}
+        keys = r.keys()
+        owner_id = (r["owner_id"] if "owner_id" in keys else None) or 0
+        return {
+            "id": r["id"], "name": r["name"], "senders": senders,
+            "used_by": used, "owner_id": owner_id,
+        }
 
-    def list_filters(self) -> list[dict]:
-        rows = self._conn.execute("SELECT id FROM filters ORDER BY name COLLATE NOCASE").fetchall()
+    def list_filters(self, owner_id: int | None = None) -> list[dict]:
+        q = "SELECT id FROM filters"
+        vals: list[object] = []
+        if owner_id is not None:
+            q += " WHERE owner_id = ?"; vals.append(int(owner_id))
+        q += " ORDER BY name COLLATE NOCASE"
+        rows = self._conn.execute(q, vals).fetchall()
         return [self.get_filter(r["id"]) for r in rows]
 
     def add_filter_sender(self, filter_id: int, pattern: str) -> bool:
@@ -555,20 +766,28 @@ class Storage:
         )
         self._conn.commit()
 
-    def traffic_summary(self) -> dict:
+    def traffic_summary(self, owner_id: int | None = None) -> dict:
         today = date.today().isoformat()
+        # Scope to one owner by restricting to the mailboxes they currently own.
+        scope, sv = "", []
+        if owner_id is not None:
+            scope = " AND email IN (SELECT email FROM accounts WHERE owner_id = ?)"
+            sv = [int(owner_id)]
         row_today = self._conn.execute(
             "SELECT COALESCE(SUM(bytes_down),0) d, COALESCE(SUM(bytes_up),0) u, "
-            "COALESCE(SUM(emails),0) e FROM traffic WHERE day = ?",
-            (today,),
+            "COALESCE(SUM(emails),0) e FROM traffic WHERE day = ?" + scope,
+            (today, *sv),
         ).fetchone()
         row_total = self._conn.execute(
             "SELECT COALESCE(SUM(bytes_down),0) d, COALESCE(SUM(bytes_up),0) u, "
-            "COALESCE(SUM(emails),0) e FROM traffic"
+            "COALESCE(SUM(emails),0) e FROM traffic WHERE 1=1" + scope,
+            (*sv,),
         ).fetchone()
         per = self._conn.execute(
             "SELECT email, SUM(bytes_down) d, SUM(bytes_up) u, SUM(emails) e "
-            "FROM traffic GROUP BY email ORDER BY (SUM(bytes_down)+SUM(bytes_up)) DESC"
+            "FROM traffic WHERE 1=1" + scope +
+            " GROUP BY email ORDER BY (SUM(bytes_down)+SUM(bytes_up)) DESC",
+            (*sv,),
         ).fetchall()
         return {
             "today": {"down": row_today["d"], "up": row_today["u"], "emails": row_today["e"]},
@@ -594,12 +813,13 @@ class Storage:
     def add_email(
         self, email: str, uid: str, from_addr: str, subject: str,
         date_str: str, html_path: str, cap: int = 200, sent: int = 0,
+        owner_tg: int = 0,
     ) -> int:
         cur = self._conn.execute(
             "INSERT INTO emails (email, uid, from_addr, subject, date_str, html_path, "
-            "received_at, sent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "received_at, sent, owner_tg) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (email, uid or "", from_addr or "", subject or "", date_str or "",
-             html_path or "", int(datetime.now().timestamp()), 1 if sent else 0),
+             html_path or "", int(datetime.now().timestamp()), 1 if sent else 0, int(owner_tg)),
         )
         self._conn.commit()
         self._prune_emails(email, cap)
@@ -684,6 +904,7 @@ class Storage:
                 "SELECT pattern FROM keywords WHERE account_id = ?", (r["id"],)
             ).fetchall()
         ]
+        owner_id = (r["owner_id"] if "owner_id" in r.keys() else None) or None
         snap = {
             "email": r["email"],
             "password_enc": r["password_enc"],
@@ -693,20 +914,25 @@ class Storage:
             "label": r["label"],
             "proxy": r["proxy"] if "proxy" in r.keys() else "",
             "filter_id": r["filter_id"] if "filter_id" in r.keys() else None,
+            "owner_id": owner_id,
             "keywords": kws,
         }
         self._conn.execute(
-            "INSERT INTO archived_accounts (email, snapshot, archived_at) VALUES (?, ?, ?)",
-            (email, json.dumps(snap), int(datetime.now().timestamp())),
+            "INSERT INTO archived_accounts (email, snapshot, archived_at, owner_id) "
+            "VALUES (?, ?, ?, ?)",
+            (email, json.dumps(snap), int(datetime.now().timestamp()), owner_id),
         )
         self._conn.execute("DELETE FROM accounts WHERE email = ?", (email,))
         self._conn.commit()
         return True
 
-    def list_archived(self) -> list[dict]:
-        rows = self._conn.execute(
-            "SELECT id, email, archived_at FROM archived_accounts ORDER BY archived_at DESC"
-        ).fetchall()
+    def list_archived(self, owner_id: int | None = None) -> list[dict]:
+        q = "SELECT id, email, archived_at FROM archived_accounts"
+        vals: list[object] = []
+        if owner_id is not None:
+            q += " WHERE owner_id = ?"; vals.append(int(owner_id))
+        q += " ORDER BY archived_at DESC"
+        rows = self._conn.execute(q, vals).fetchall()
         return [
             {"id": r["id"], "email": r["email"], "archived_at": r["archived_at"]} for r in rows
         ]
@@ -734,13 +960,14 @@ class Storage:
             "SELECT 1 FROM filters WHERE id = ?", (fid,)
         ).fetchone():
             fid = None  # filter was deleted meanwhile
+        owner_id = snap.get("owner_id")
         cur = self._conn.execute(
             "INSERT INTO accounts (email, password_enc, imap_host, imap_port, enabled, "
-            "delete_mode, label, proxy, filter_id) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)",
+            "delete_mode, label, proxy, filter_id, owner_id) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
             (
                 email, snap["password_enc"], snap["imap_host"], snap["imap_port"],
                 snap.get("delete_mode", "permanent"), snap.get("label", ""),
-                snap.get("proxy", ""), fid,
+                snap.get("proxy", ""), fid, owner_id,
             ),
         )
         acc_id = cur.lastrowid

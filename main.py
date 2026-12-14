@@ -15,7 +15,7 @@ from aiogram.types import BotCommand
 from src.config import load_config
 from src.crypto import Cipher
 from src.storage import Storage
-from src.telegram_bot import build_router
+from src.telegram_bot import build_gate_router, build_router
 from src.worker import HeartbeatService, MailWorker, ResendService, StatusRegistry
 
 logging.basicConfig(
@@ -33,11 +33,23 @@ async def main() -> None:
     storage = Storage(config.base_dir / config.storage.db_path, cipher)
     config.html_output_dir.mkdir(parents=True, exist_ok=True)
 
+    # Seed admins from config. The FIRST admin claims any mailbox/filter the migration
+    # left ownerless, so a previously single-user bot simply becomes that admin's.
+    for i, admin_tg in enumerate(config.telegram.admin_ids):
+        storage.ensure_admin(admin_tg, claim_orphans=(i == 0))
+
     status = StatusRegistry()
     bot = Bot(config.telegram.bot_token)
+    me = await bot.get_me()
     dp = Dispatcher()
     worker = MailWorker(bot, storage, config, status)
-    dp.include_router(build_router(storage, config, status, on_accounts_changed=worker.kick))
+    dp.include_router(
+        build_router(storage, config, status, on_accounts_changed=worker.kick,
+                     bot_username=me.username)
+    )
+    # Non-active users (unknown / pending / blocked) fall through to the gate, which
+    # runs the approval flow. Must be included AFTER the main router.
+    dp.include_router(build_gate_router(storage, config))
 
     worker_task = asyncio.create_task(worker.run())
     heartbeat = HeartbeatService(bot, storage, config, status)
