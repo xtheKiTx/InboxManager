@@ -8,6 +8,8 @@ interface inside the bot**. Same code runs on Windows and Raspberry Pi / a VPS.
 
 Telegram becomes your searchable archive — a small, private CRM for mail.
 
+> **Multi-tenant.** Admins (from `config.json`) plus partners granted at runtime by approval; each partner has their own isolated mailboxes and filters, and admins get a **👑 Партнёры** panel. A practical cheat-sheet in Russian — access, deploy, backups, diagnostics — lives in [`СПРАВКА.md`](СПРАВКА.md).
+
 ## What's inside
 
 | File | Role |
