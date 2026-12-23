@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from imap_tools import AND, MailBox
+from imap_tools import AND, MailBox, MailBoxStartTls
 from imap_tools.errors import MailboxFetchError
 
 log = logging.getLogger(__name__)
@@ -65,6 +65,52 @@ class _ProxyMailBox(MailBox):
             timeout=self._timeout,
             proxy=self._proxy_cfg,
         )
+
+
+class _ProxyIMAP4(imaplib.IMAP4):
+    """Plain (non-SSL) IMAP4 whose TCP socket is opened through a SOCKS5 proxy.
+    Used as the STARTTLS base: the TLS upgrade happens after connect()."""
+
+    def __init__(self, host, port, *, timeout=None, proxy=None):
+        self._proxy = proxy
+        super().__init__(host, port, timeout=timeout)
+
+    def _create_socket(self, timeout=None):
+        if self._proxy:
+            import socks  # PySocks; imported only when a proxy is configured
+
+            sock = socks.socksocket()
+            sock.set_proxy(
+                socks.SOCKS5,
+                self._proxy["host"],
+                int(self._proxy["port"]),
+                username=self._proxy.get("user"),
+                password=self._proxy.get("password"),
+            )
+            sock.settimeout(timeout)
+            sock.connect((self.host, self.port))
+        else:
+            sock = socket.create_connection((self.host, self.port), timeout)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
+        return sock
+
+
+class _ProxyMailBoxStartTls(MailBoxStartTls):
+    """STARTTLS MailBox whose plain IMAP client routes through a SOCKS5 proxy."""
+
+    def __init__(self, *args, proxy=None, **kwargs):
+        self._proxy_cfg = proxy
+        super().__init__(*args, **kwargs)
+
+    def _get_mailbox_client(self) -> imaplib.IMAP4:
+        client = _ProxyIMAP4(
+            self._host, self._port, timeout=self._timeout, proxy=self._proxy_cfg
+        )
+        client.starttls(self._ssl_context)
+        return client
 
 
 @dataclass
@@ -198,13 +244,15 @@ def _matches(from_addr: str, subject: str, keywords: list[str]) -> bool:
 
 class ImapAccountClient:
     def __init__(
-        self, host: str, port: int, email: str, password: str, proxy: dict | None = None
+        self, host: str, port: int, email: str, password: str, proxy: dict | None = None,
+        security: str = "ssl",
     ) -> None:
         self.host = host
         self.port = port
         self.email = email
         self.password = password
         self.proxy = proxy
+        self.security = security or "ssl"
         self._box: MailBox | None = None
         self._selected: str | None = None   # folder currently SELECTed on this session
         self.session_id = 0                 # changes on every new login
@@ -217,16 +265,26 @@ class ImapAccountClient:
     def connect(self) -> MailBox:
         if self._box is not None:
             return self._box
-        # No proxy -> stock imap_tools (unchanged path). Proxy -> SOCKS5 MailBox.
+        # No proxy -> stock imap_tools. Proxy -> SOCKS5 MailBox. STARTTLS gets the
+        # plain-then-upgrade variant; everything else is SSL (993).
+        starttls = self.security == "starttls"
         if self.proxy:
-            box = _ProxyMailBox(self.host, port=self.port, proxy=self.proxy)
+            if starttls:
+                box = _ProxyMailBoxStartTls(self.host, port=self.port, proxy=self.proxy)
+            else:
+                box = _ProxyMailBox(self.host, port=self.port, proxy=self.proxy)
         else:
-            box = MailBox(self.host, port=self.port)
+            if starttls:
+                box = MailBoxStartTls(self.host, port=self.port)
+            else:
+                box = MailBox(self.host, port=self.port)
         box.login(self.email, self.password, initial_folder="INBOX")
         self._box = box
         self._selected = "INBOX"
         self.session_id = next(_SESSION_IDS)
-        log.info("Connected: %s%s", self.email, " via proxy" if self.proxy else "")
+        log.info("Connected: %s%s%s", self.email,
+                 " via proxy" if self.proxy else "",
+                 " (starttls)" if starttls else "")
         return box
 
     def close(self) -> None:

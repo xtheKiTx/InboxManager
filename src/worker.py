@@ -337,7 +337,7 @@ class MailWorker:
         """Real IMAP login probe through a specific proxy (not a TCP-only check — that
         gave false positives and caused proxy thrashing). Used to decide whether a
         recovered home proxy can actually serve this mailbox before returning to it."""
-        c = ImapAccountClient(acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy)
+        c = ImapAccountClient(acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy, security=acc.security)
         try:
             c.connect()
             return True
@@ -462,7 +462,7 @@ class MailWorker:
         idx = order[pos] if pool else 0
         proxy = pool[idx] if pool else None
         client = ImapAccountClient(
-            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy, security=acc.security
         )
         st = self.status.get(acc.email)
         self._use_proxy(acc.email, proxy, st)
@@ -506,7 +506,7 @@ class MailWorker:
                     idx = order[0] if pool else 0
                     proxy = pool[idx] if pool else None
                     client = ImapAccountClient(
-                        acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+                        acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy, security=acc.security
                     )
                     self._use_proxy(acc.email, proxy, st)
                     fails = 0
@@ -546,7 +546,7 @@ class MailWorker:
                         pos = 0
                         proxy = best
                         client = ImapAccountClient(
-                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy, security=acc.security
                         )
                         self._use_proxy(acc.email, proxy, st)
                         first = True
@@ -669,7 +669,7 @@ class MailWorker:
                         )
                         proxy = work_proxy
                         client = ImapAccountClient(
-                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy, security=acc.security
                         )
                         self._use_proxy(acc.email, proxy, st)
                         last_home_try = time.time()
@@ -700,7 +700,7 @@ class MailWorker:
                     if cands and self._proxy_key(cands[0]) != self._proxy_key(proxy):
                         proxy = cands[0]
                         client = ImapAccountClient(
-                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy, security=acc.security
                         )
                         self._use_proxy(acc.email, proxy, st)
 

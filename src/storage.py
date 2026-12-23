@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
+import time
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -30,8 +31,13 @@ PROVIDERS: dict[str, tuple[str, int]] = {
 
 
 def guess_imap(email: str) -> tuple[str, int] | None:
+    """Built-in providers only (SSL). Kept for callers that don't need the directory."""
     domain = email.split("@", 1)[-1].lower()
     return PROVIDERS.get(domain)
+
+
+def _email_domain(email: str) -> str:
+    return email.split("@", 1)[-1].strip().lower()
 
 
 @dataclass
@@ -52,6 +58,7 @@ class Account:
     filter_senders: list[str] = field(default_factory=list)
     owner_id: int = 0                      # users.id of the mailbox owner (0 = unassigned)
     owner_tg: int = 0                      # owner's Telegram id — where notices are sent
+    security: str = "ssl"                  # IMAP transport: "ssl" (993) | "starttls" (143)
 
     @property
     def match_patterns(self) -> list[str]:
@@ -85,7 +92,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     label        TEXT NOT NULL DEFAULT '',
     proxy        TEXT NOT NULL DEFAULT '',
     owner_id     INTEGER,
-    proxy_id     INTEGER
+    proxy_id     INTEGER,
+    security     TEXT NOT NULL DEFAULT 'ssl'
 );
 CREATE TABLE IF NOT EXISTS keywords (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,6 +123,17 @@ CREATE TABLE IF NOT EXISTS proxies (
 CREATE TABLE IF NOT EXISTS app_settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+-- Shared directory of IMAP endpoints by domain, grown as unknown providers are added
+-- (admin-managed; partners contribute during add). Global, not per-owner.
+CREATE TABLE IF NOT EXISTS imap_servers (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    domain    TEXT UNIQUE NOT NULL,
+    host      TEXT NOT NULL,
+    port      INTEGER NOT NULL DEFAULT 993,
+    security  TEXT NOT NULL DEFAULT 'ssl',
+    added_by  INTEGER,
+    added_at  INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS filters (
     id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,6 +218,11 @@ class Storage:
         # proxies (from the old web-GUI) are ownerless until ensure_admin() claims them.
         if "proxy_id" not in cols:
             self._conn.execute("ALTER TABLE accounts ADD COLUMN proxy_id INTEGER")
+            self._conn.commit()
+        if "security" not in cols:
+            self._conn.execute(
+                "ALTER TABLE accounts ADD COLUMN security TEXT NOT NULL DEFAULT 'ssl'"
+            )
             self._conn.commit()
         pcols = [r["name"] for r in self._conn.execute("PRAGMA table_info(proxies)")]
         if "owner_id" not in pcols:
@@ -361,12 +385,13 @@ class Storage:
         delete_mode: str = "trash",
         label: str = "",
         owner_id: int | None = None,
+        security: str = "ssl",
     ) -> None:
         self._conn.execute(
             "INSERT INTO accounts (email, password_enc, imap_host, imap_port, delete_mode, "
-            "label, owner_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "label, owner_id, security) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (email, self.cipher.encrypt(password), imap_host, imap_port, delete_mode, label,
-             int(owner_id) if owner_id else None),
+             int(owner_id) if owner_id else None, security or "ssl"),
         )
         self._clear_baselines(email)  # leftovers of an earlier, deleted incarnation
         self._conn.commit()
@@ -433,6 +458,7 @@ class Storage:
         imap_port: int | None = None,
         delete_mode: str | None = None,
         label: str | None = None,
+        security: str | None = None,
     ) -> bool:
         sets: list[str] = []
         vals: list[object] = []
@@ -445,6 +471,9 @@ class Storage:
         if imap_port is not None:
             sets.append("imap_port = ?")
             vals.append(imap_port)
+        if security is not None:
+            sets.append("security = ?")
+            vals.append(security or "ssl")
         if delete_mode is not None:
             if delete_mode not in ("permanent", "trash", "off"):
                 raise ValueError("delete_mode must be permanent, trash or off")
@@ -500,6 +529,7 @@ class Storage:
         keys = r.keys()
         proxy = r["proxy"] if "proxy" in keys else ""
         proxy_id = (r["proxy_id"] if "proxy_id" in keys else None) or None
+        security = (r["security"] if "security" in keys else "ssl") or "ssl"
         owner_id = (r["owner_id"] if "owner_id" in keys else None) or 0
         owner_tg = 0
         if owner_id:
@@ -540,6 +570,7 @@ class Storage:
             filter_senders=fsenders,
             owner_id=owner_id,
             owner_tg=owner_tg,
+            security=security,
         )
 
     # ---- filters (named sender sets, per owner) -------------------------
@@ -819,6 +850,49 @@ class Storage:
         if mode != "on":
             return None
         return self.get_active_proxy()
+
+    # ---- IMAP server directory (global, grown as unknown providers are added) ----
+    def resolve_server(self, email: str) -> tuple[str, int, str] | None:
+        """(host, port, security) for an email's domain: built-in providers first, then the
+        shared directory. None => unknown, caller must ask for the server."""
+        domain = _email_domain(email)
+        builtin = PROVIDERS.get(domain)
+        if builtin:
+            return (builtin[0], builtin[1], "ssl")
+        row = self._conn.execute(
+            "SELECT host, port, security FROM imap_servers WHERE domain = ?", (domain,)
+        ).fetchone()
+        if row:
+            return (row["host"], int(row["port"]), row["security"] or "ssl")
+        return None
+
+    def add_imap_server(
+        self, domain: str, host: str, port: int = 993, security: str = "ssl",
+        added_by: int | None = None,
+    ) -> None:
+        """Remember a domain's IMAP endpoint in the shared directory (upsert)."""
+        domain = domain.strip().lower().lstrip("@")
+        security = security if security in ("ssl", "starttls") else "ssl"
+        self._conn.execute(
+            "INSERT INTO imap_servers (domain, host, port, security, added_by, added_at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(domain) DO UPDATE SET host=excluded.host, port=excluded.port, "
+            "security=excluded.security",
+            (domain, host.strip(), int(port), security,
+             int(added_by) if added_by else None, int(time.time())),
+        )
+        self._conn.commit()
+
+    def list_imap_servers(self) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT id, domain, host, port, security FROM imap_servers ORDER BY domain"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_imap_server(self, server_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM imap_servers WHERE id = ?", (int(server_id),))
+        self._conn.commit()
+        return cur.rowcount > 0
 
     # ---- traffic --------------------------------------------------------
     def add_traffic(self, email: str, bytes_down: int, bytes_up: int, emails: int = 0) -> None:

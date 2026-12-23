@@ -8,7 +8,7 @@ interface inside the bot**. Same code runs on Windows and Raspberry Pi / a VPS.
 
 Telegram becomes your searchable archive — a small, private CRM for mail.
 
-> **Multi-tenant.** Admins (from `config.json`) plus partners granted at runtime by approval; each partner has their own isolated mailboxes, filters and proxies, and admins get a **👑 Партнёры** panel. Mailboxes auto-spread across IPs under a per-IP cap (the free server IP fills first, proxies take the overflow, freed direct slots backfill), with a fast-retry-then-cooldown reconnect whose next attempt time shows in the bot. A practical cheat-sheet in Russian — access, proxies, deploy, backups, diagnostics — lives in [`СПРАВКА.md`](СПРАВКА.md).
+> **Multi-tenant.** Admins (from `config.json`) plus partners granted at runtime by approval; each partner has their own isolated mailboxes, filters and proxies, and admins get a **👑 Партнёры** panel. Mailboxes auto-spread across IPs under a per-IP cap (the free server IP fills first, proxies take the overflow, freed direct slots backfill), with a fast-retry-then-cooldown reconnect whose next attempt time shows in the bot. Unknown providers aren't a dead end: the bot asks for the IMAP server (`domain:host:port[:starttls]`) during add and, once a login succeeds, remembers it in a shared directory (admin-managed via **🗄 Серверы**; partners contribute but can't browse it). A practical cheat-sheet in Russian — access, proxies, servers, deploy, backups, diagnostics — lives in [`СПРАВКА.md`](СПРАВКА.md).
 
 ## What's inside
 

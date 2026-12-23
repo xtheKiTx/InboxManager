@@ -37,7 +37,7 @@ from aiogram.types import (
 
 from .config import Config
 from .imap_client import ImapAccountClient, parse_proxy_line
-from .storage import Storage, guess_imap
+from .storage import Storage
 
 log = logging.getLogger(__name__)
 
@@ -92,7 +92,10 @@ def main_menu_kb(is_admin: bool = False) -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:home")],
     ]
     if is_admin:
-        rows.insert(0, [InlineKeyboardButton(text="👑 Партнёры", callback_data="adm:home")])
+        rows.insert(0, [
+            InlineKeyboardButton(text="👑 Партнёры", callback_data="adm:home"),
+            InlineKeyboardButton(text="🗄 Серверы", callback_data="srv:home"),
+        ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -148,6 +151,7 @@ def main_menu_text(storage: Storage, status, owner_id: int) -> str:
 
 class AddAccount(StatesGroup):
     waiting = State()
+    server = State()   # asking for an unknown provider's IMAP server during add
 
 
 ADD_PROMPT = (
@@ -157,6 +161,7 @@ ADD_PROMPT = (
     "• списком — по одной <code>mail:pass</code> на строку\n"
     "• или <b>.txt-файлом</b> с такими строками\n\n"
     "IMAP-хост определю сам для t-online / web.de / gmx и др. "
+    "Если провайдер незнаком — спрошу сервер и запомню его на будущее. "
     "Мусор после пароля (через пробел) отброшу. "
     "Сообщение с паролями удалю сразу после разбора."
 )
@@ -183,6 +188,24 @@ def parse_cred(line: str) -> tuple[str, str] | None:
     return email, password
 
 
+def parse_server_spec(line: str) -> tuple[str, str, int, str] | None:
+    """'domain:host:port' or 'domain:host:port:ssl|starttls' -> (domain, host, port, security).
+    Security aliases: ssl/tls/993 -> ssl; starttls/143 -> starttls. None if malformed."""
+    parts = [p.strip() for p in (line or "").strip().split(":")]
+    if len(parts) < 3:
+        return None
+    domain, host, port = parts[0], parts[1], parts[2]
+    domain = domain.lower().lstrip("@")
+    if "." not in domain or not host or not port.isdigit():
+        return None
+    sec_raw = parts[3].lower() if len(parts) >= 4 and parts[3] else "ssl"
+    if sec_raw in ("starttls", "tls143", "143"):
+        security = "starttls"
+    else:
+        security = "ssl"
+    return domain, host, int(port), security
+
+
 def _build_pool(config: Config, storage: Storage) -> list:
     """Full proxy pool (primary + backups, exact-duplicate sessions removed), so the
     add wizard can try them one by one instead of failing on a single bad proxy."""
@@ -202,7 +225,7 @@ def _build_pool(config: Config, storage: Storage) -> list:
 
 
 def _test_login(
-    host: str, port: int, email: str, password: str, pool: list
+    host: str, port: int, email: str, password: str, pool: list, security: str = "ssl"
 ) -> tuple[bool, str, tuple[int, int] | None]:
     """Try logging in through each proxy in the pool until one works. Returns
     (ok, error, (UIDVALIDITY, UIDNEXT) of INBOX or None). A bad/flaky proxy no longer
@@ -212,7 +235,7 @@ def _test_login(
     gets round to its first pass (mail sent in between used to be silently skipped)."""
     last_err = "не удалось подключиться"
     for proxy in pool or [None]:
-        client = ImapAccountClient(host, port, email, password, proxy=proxy)
+        client = ImapAccountClient(host, port, email, password, proxy=proxy, security=security)
         try:
             client.connect()
             try:
@@ -228,6 +251,78 @@ def _test_login(
             except Exception:
                 pass
     return False, last_err, None
+
+
+async def _add_one(
+    storage: Storage, config: Config, pool: list, me: int,
+    email: str, password: str, host: str, port: int, security: str,
+) -> tuple[str, str]:
+    """Test-login then add or update one mailbox for owner `me`.
+    Returns (outcome, err) where outcome is 'added' | 'updated' | 'taken' | 'authfail'."""
+    existing = storage.get_account(email)
+    if existing and existing.owner_id != me:
+        return "taken", ""
+    test_pool = [None] if host in set(config.defaults.direct_hosts or []) else pool
+    ok, err, baseline = await asyncio.to_thread(
+        _test_login, host, port, email, password, test_pool, security
+    )
+    if not ok:
+        return "authfail", err
+    if existing:
+        storage.update_account(email, password, host, port, security=security)
+        if baseline:  # keep an existing watermark: it may have unprocessed mail
+            storage.set_baseline(email, *baseline, only_if_missing=True)
+        return "updated", ""
+    storage.add_account(email, password, host, port, config.defaults.delete_mode,
+                        owner_id=me, security=security)
+    if baseline:
+        storage.set_baseline(email, *baseline)
+    return "added", ""
+
+
+def _add_summary_lines(added, updated, auth_fail, taken, bad_fmt) -> list[str]:
+    def esc(s: object) -> str:
+        return html.escape(str(s))
+    lines: list[str] = []
+    if added:
+        lines.append("✅ <b>Добавлено:</b> " + ", ".join(esc(e) for e in added))
+    if updated:
+        lines.append("♻️ <b>Обновлено:</b> " + ", ".join(esc(e) for e in updated))
+    if auth_fail:
+        lines.append("⛔ <b>Не авторизовано:</b>")
+        lines += [f"   • {esc(e)} — {esc(err)}" for e, err in auth_fail]
+    if taken:
+        lines.append("🚫 <b>Уже в работе у другого пользователя:</b> "
+                     + ", ".join(esc(e) for e in taken))
+    if bad_fmt:
+        lines.append(f"⚠️ Пропущено нераспознанных строк: {bad_fmt}")
+    return lines
+
+
+async def _finish_add(msg, state, added, updated, auth_fail, taken, bad_fmt, still_unknown) -> None:
+    """Render the add result, offer the filter step if anything is now in work."""
+    targets = added + updated
+    if targets:
+        await state.set_state(AssignFlow.pick)
+        await state.update_data(emails=targets)
+    else:
+        await state.clear()
+    lines = _add_summary_lines(added, updated, auth_fail, taken, bad_fmt)
+    if still_unknown:
+        lines.append("❓ <b>Сервер не задан, пропущено:</b> "
+                     + ", ".join(html.escape(d) for d in still_unknown))
+    if targets:
+        lines.append("\nЗелёные ящики уже в работе — ловлю новые письма с этого момента.")
+    rows = []
+    if targets:
+        rows.append([InlineKeyboardButton(text="🧩 Настроить фильтр", callback_data="asg:open")])
+    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    body = "\n".join(lines) or "Готово."
+    try:
+        await msg.edit_text(body, reply_markup=kb, parse_mode="HTML")
+    except Exception:
+        await msg.answer(body, reply_markup=kb, parse_mode="HTML")
 
 
 class FilterFlow(StatesGroup):
@@ -360,6 +455,10 @@ _MODE_NAMES = {"permanent": "🔴 перманентно", "trash": "🗑 в к�
 class ProxyFlow(StatesGroup):
     paste = State()      # typing a custom proxy line for one mailbox (acc_id in FSM data)
     add = State()        # typing proxy line(s) to add to the owner's inventory
+
+
+class ServerFlow(StatesGroup):
+    add = State()        # admin typing domain:host:port[:security] line(s) for the directory
 
 
 def _proxy_line(host: str, port, user: str | None, pw: str | None) -> str:
@@ -498,7 +597,8 @@ def account_detail_view(storage: Storage, acc_id: int, status=None, owner_id: in
         f"📬 <b>{html.escape(a.email)}</b>\n"
         f"<code>{html.escape(a.email)}:{html.escape(a.password)}</code>\n\n"
         f"Статус: {'✅ включён' if a.enabled else '⛔ выключен'}\n"
-        f"Хост: {html.escape(a.imap_host)}:{a.imap_port}\n"
+        f"Хост: {html.escape(a.imap_host)}:{a.imap_port}"
+        f"{' · STARTTLS' if a.security == 'starttls' else ''}\n"
         f"Прокси: {html.escape(prox)}{conn_lines}\n"
         f"Фильтр: {html.escape(flt)}\n"
         f"Доп. слова: {html.escape(extra)}\n"
@@ -585,6 +685,28 @@ def proxies_view(storage: Storage, owner_id: int) -> tuple[str, InlineKeyboardMa
         lbl = p["label"] or f"{p['host']}:{p['port']}"
         rows.append([InlineKeyboardButton(text=f"🗑 {lbl} (почт: {p['pins']})",
                                           callback_data=f"px:del:{p['id']}")])
+    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def servers_view(storage: Storage) -> tuple[str, InlineKeyboardMarkup]:
+    """The shared IMAP-server directory (admin only). Built-in providers aren't listed —
+    they resolve automatically; this is the base grown from unknown ones."""
+    servers = storage.list_imap_servers()
+    lines = ["🗄 <b>Серверы IMAP</b> (общий справочник)\n"]
+    if not servers:
+        lines.append("Пока пусто. web.de, gmx, t-online и другие известные определяются сами.\n"
+                     "Добавь неизвестный строкой <code>домен:сервер:порт[:starttls]</code>.")
+    else:
+        lines.append(f"Всего: {len(servers)}. Нажми, чтобы удалить.\n")
+        for s in servers:
+            sec = "" if s["security"] == "ssl" else " · STARTTLS"
+            lines.append(f"• <b>{html.escape(s['domain'])}</b> → "
+                         f"{html.escape(s['host'])}:{s['port']}{sec}")
+    rows = [[InlineKeyboardButton(text="➕ Добавить сервер", callback_data="srv:add")]]
+    for s in servers:
+        rows.append([InlineKeyboardButton(text=f"🗑 {s['domain']}",
+                                          callback_data=f"srv:del:{s['id']}")])
     rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -956,14 +1078,16 @@ def build_router(
         email, password = parts[0], parts[1]
         host = parts[2] if len(parts) > 2 else None
         port = int(parts[3]) if len(parts) > 3 else 993
+        security = parts[4].lower() if len(parts) > 4 else "ssl"
+        security = "starttls" if security in ("starttls", "143") else "ssl"
         if not host:
-            guess = guess_imap(email)
-            if not guess:
+            resolved = storage.resolve_server(email)
+            if not resolved:
                 await message.answer(
                     f"Unknown provider for {email}. Add host: /add {email} <pass> <imap.host> 993"
                 )
                 return
-            host, port = guess
+            host, port, security = resolved
         # An email is global-unique; refuse if someone else already works it.
         existing = storage.get_account(email)
         if existing and existing.owner_id != oid(message):
@@ -971,10 +1095,11 @@ def build_router(
             return
         try:
             if existing:
-                storage.update_account(email, password, host, port)
+                storage.update_account(email, password, host, port, security=security)
             else:
                 storage.add_account(email, password, host, port,
-                                    config.defaults.delete_mode, owner_id=oid(message))
+                                    config.defaults.delete_mode, owner_id=oid(message),
+                                    security=security)
         except Exception as e:
             await message.answer(f"Could not add {email}: {e}")
             return
@@ -1135,77 +1260,138 @@ def build_router(
         added: list[str] = []
         updated: list[str] = []
         auth_fail: list[tuple[str, str]] = []
-        unknown: list[str] = []
         taken: list[str] = []
+        pending_unknown: list[tuple[str, str]] = []   # creds whose domain has no known server
         for email, password in creds:
-            guess = guess_imap(email)
-            if not guess:
-                unknown.append(email)
+            resolved = storage.resolve_server(email)
+            if not resolved:
+                pending_unknown.append((email, password))
                 continue
-            host, port = guess
-            existing = storage.get_account(email)
-            if existing and existing.owner_id != me:
-                taken.append(email)  # globally unique: already worked by someone else
-                continue
-            test_pool = [None] if host in set(config.defaults.direct_hosts or []) else pool
-            ok, err, baseline = await asyncio.to_thread(
-                _test_login, host, port, email, password, test_pool
+            host, port, security = resolved
+            outcome, err = await _add_one(
+                storage, config, pool, me, email, password, host, port, security
             )
-            if not ok:
+            if outcome == "taken":
+                taken.append(email)
+            elif outcome == "authfail":
                 auth_fail.append((email, err))
-                continue
-            if existing:
-                storage.update_account(email, password, host, port)
-                if baseline:  # keep an existing watermark: it may have unprocessed mail
-                    storage.set_baseline(email, *baseline, only_if_missing=True)
+            elif outcome == "updated":
                 updated.append(email)
             else:
-                storage.add_account(email, password, host, port,
-                                    config.defaults.delete_mode, owner_id=me)
-                if baseline:
-                    storage.set_baseline(email, *baseline)
                 added.append(email)
 
-        targets = added + updated
-        if targets:
-            await state.set_state(AssignFlow.pick)
-            await state.update_data(emails=targets)
-        else:
+        # Unknown providers: ask the user for the server, remember it on success.
+        if pending_unknown:
+            domains = sorted({e.split("@", 1)[-1].lower() for e, _ in pending_unknown})
+            await state.set_state(AddAccount.server)
+            await state.update_data(
+                pending=[[e, p] for e, p in pending_unknown],
+                targets=added + updated,
+                added=added, updated=updated,
+                auth_fail=[[e, er] for e, er in auth_fail],
+                taken=taken, bad_fmt=bad_fmt,
+            )
+            dl = ", ".join(html.escape(d) for d in domains)
+            await progress.edit_text(
+                f"❓ Не знаю IMAP-сервер для: <b>{dl}</b>\n\n"
+                "Пришли строку <code>домен:сервер:порт</code> — по одной на домен.\n"
+                "Если нужен STARTTLS, добавь в конце <code>:starttls</code>.\n\n"
+                "Например:\n<code>arcor.de:imap.arcor.de:993</code>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="⏭ Пропустить эти", callback_data="add:skipunknown"),
+                    InlineKeyboardButton(text="✖ Отмена", callback_data="add:cancel"),
+                ]]),
+                parse_mode="HTML",
+            )
+            return
+
+        await _finish_add(progress, state, added, updated, auth_fail, taken, bad_fmt, [])
+
+    @router.message(AddAccount.server)
+    async def add_server_input(message: Message, state: FSMContext) -> None:
+        data = await state.get_data()
+        pending = [(e, p) for e, p in data.get("pending", [])]
+        if not pending:
             await state.clear()
-
-        def esc(s: object) -> str:
-            return html.escape(str(s))
-
-        lines = []
-        if added:
-            lines.append("✅ <b>Добавлено:</b> " + ", ".join(esc(e) for e in added))
-        if updated:
-            lines.append("♻️ <b>Обновлено:</b> " + ", ".join(esc(e) for e in updated))
-        if auth_fail:
-            lines.append("⛔ <b>Не авторизовано:</b>")
-            lines += [f"   • {esc(e)} — {esc(err)}" for e, err in auth_fail]
-        if unknown:
-            lines.append(
-                "❓ <b>Неизвестный провайдер</b> (добавь хост вручную через /add): "
-                + ", ".join(esc(e) for e in unknown)
+            await message.answer("Нет ожидающих ящиков.",
+                                 reply_markup=main_menu_kb(is_admin(message)))
+            return
+        specs: dict[str, tuple[str, int, str]] = {}
+        for line in (message.text or "").splitlines():
+            if not line.strip():
+                continue
+            ps = parse_server_spec(line)
+            if ps:
+                specs[ps[0]] = (ps[1], ps[2], ps[3])
+        if not specs:
+            await message.answer(
+                "⚠️ Не понял формат. Пример: <code>arcor.de:imap.arcor.de:993</code>",
+                parse_mode="HTML")
+            return
+        try:
+            await message.delete()
+        except Exception:
+            pass
+        me = oid(message)
+        pool = _build_pool(config, storage)
+        added = list(data.get("added", []))
+        updated = list(data.get("updated", []))
+        auth_fail = [(e, er) for e, er in data.get("auth_fail", [])]
+        taken = list(data.get("taken", []))
+        bad_fmt = int(data.get("bad_fmt", 0))
+        saved: set[str] = set()
+        still: list[tuple[str, str]] = []
+        progress = await message.answer("⏳ Проверяю сервер…")
+        for email, password in pending:
+            domain = email.split("@", 1)[-1].lower()
+            spec = specs.get(domain)
+            if not spec:
+                still.append((email, password))
+                continue
+            host, port, security = spec
+            outcome, err = await _add_one(
+                storage, config, pool, me, email, password, host, port, security
             )
-        if taken:
-            lines.append("🚫 <b>Уже в работе у другого пользователя:</b> "
-                         + ", ".join(esc(e) for e in taken))
-        if bad_fmt:
-            lines.append(f"⚠️ Пропущено нераспознанных строк: {bad_fmt}")
-        if added or updated:
-            lines.append("\nЗелёные ящики уже в работе — ловлю новые письма с этого момента.")
-
-        rows = []
-        if targets:
-            rows.append(
-                [InlineKeyboardButton(text="🧩 Настроить фильтр", callback_data="asg:open")]
+            if outcome == "taken":
+                taken.append(email)
+            elif outcome == "authfail":
+                auth_fail.append((email, err))
+            else:
+                # Connection worked -> remember this domain's server for everyone (once).
+                if domain not in saved:
+                    storage.add_imap_server(domain, host, port, security, added_by=me)
+                    saved.add(domain)
+                (updated if outcome == "updated" else added).append(email)
+        if still:
+            await state.update_data(
+                pending=[[e, p] for e, p in still],
+                added=added, updated=updated,
+                auth_fail=[[e, er] for e, er in auth_fail],
+                taken=taken, bad_fmt=bad_fmt,
             )
-        rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
-        await progress.edit_text(
-            "\n".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-            parse_mode="HTML",
+            rem = sorted({e.split("@", 1)[-1].lower() for e, _ in still})
+            await progress.edit_text(
+                "Осталось указать сервер для: <b>"
+                + ", ".join(html.escape(d) for d in rem) + "</b>\n"
+                "Формат: <code>домен:сервер:порт[:starttls]</code>",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="⏭ Пропустить эти", callback_data="add:skipunknown"),
+                    InlineKeyboardButton(text="✖ Отмена", callback_data="add:cancel"),
+                ]]),
+                parse_mode="HTML")
+            return
+        await _finish_add(progress, state, added, updated, auth_fail, taken, bad_fmt, [])
+
+    @router.callback_query(F.data == "add:skipunknown")
+    async def cb_add_skip_unknown(cq: CallbackQuery, state: FSMContext) -> None:
+        data = await state.get_data()
+        skipped = sorted({e.split("@", 1)[-1].lower() for e, _ in data.get("pending", [])})
+        await cq.answer()
+        await _finish_add(
+            cq.message, state,
+            list(data.get("added", [])), list(data.get("updated", [])),
+            [(e, er) for e, er in data.get("auth_fail", [])],
+            list(data.get("taken", [])), int(data.get("bad_fmt", 0)), skipped,
         )
 
     # ---- Filters section (phase 3) ----
@@ -1651,6 +1837,63 @@ def build_router(
         kick()  # mailboxes pinned here fell back to auto -> re-spread
         await cq.answer("Удалён")
         text, kb = proxies_view(storage, oid(cq))
+        await _safe_edit(cq, text, kb)
+
+    # ---- IMAP server directory (admin only) ----
+    @router.callback_query(F.data == "srv:home")
+    async def cb_servers(cq: CallbackQuery, state: FSMContext) -> None:
+        if not is_admin(cq):
+            await cq.answer("Только для админа", show_alert=True)
+            return
+        await state.clear()
+        text, kb = servers_view(storage)
+        await cq.answer()
+        await _safe_edit(cq, text, kb)
+
+    @router.callback_query(F.data == "srv:add")
+    async def cb_srv_add(cq: CallbackQuery, state: FSMContext) -> None:
+        if not is_admin(cq):
+            await cq.answer("Только для админа", show_alert=True)
+            return
+        await state.set_state(ServerFlow.add)
+        await cq.answer()
+        await cq.message.edit_text(
+            "Добавь IMAP-сервер, по одной строке:\n"
+            "<code>домен:сервер:порт</code> или <code>домен:сервер:порт:starttls</code>\n\n"
+            "Например:\n<code>arcor.de:imap.arcor.de:993</code>",
+            reply_markup=_back_kb("srv:home"), parse_mode="HTML",
+        )
+
+    @router.message(ServerFlow.add)
+    async def srv_add_input(message: Message, state: FSMContext) -> None:
+        if not is_admin(message):
+            await state.clear()
+            return
+        added, bad = 0, 0
+        for ln in (message.text or "").splitlines():
+            if not ln.strip():
+                continue
+            ps = parse_server_spec(ln)
+            if not ps:
+                bad += 1
+                continue
+            domain, host, port, security = ps
+            storage.add_imap_server(domain, host, port, security, added_by=oid(message))
+            added += 1
+        await state.clear()
+        text, kb = servers_view(storage)
+        note = f"✅ Добавлено/обновлено: {added}" + (f", не разобрал: {bad}" if bad else "")
+        await message.answer(f"{note}\n\n{text}", reply_markup=kb, parse_mode="HTML")
+
+    @router.callback_query(F.data.startswith("srv:del:"))
+    async def cb_srv_del(cq: CallbackQuery) -> None:
+        if not is_admin(cq):
+            await cq.answer("Только для админа", show_alert=True)
+            return
+        sid = int(cq.data.split(":")[2])
+        storage.delete_imap_server(sid)
+        await cq.answer("Удалён")
+        text, kb = servers_view(storage)
         await _safe_edit(cq, text, kb)
 
     @router.callback_query(F.data.startswith("acc:delkw:"))
