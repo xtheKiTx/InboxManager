@@ -12,6 +12,7 @@ import logging
 import random
 import time
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -61,6 +62,9 @@ class AccountStatus:
     verified_invalid: bool = False  # confirmed dead after re-testing on other IPs
     verify_note: str = ""       # human verdict shown in menu / alert
     verify_checked: int = 0     # how many other IPs the last verification tried
+    fails: int = 0              # current consecutive-failure streak (0 = healthy)
+    next_retry_at: float = 0.0  # epoch of the next reconnect attempt while cooling down
+    cooling: bool = False       # True once fast retries gave up and the box is resting
 
 
 class StatusRegistry:
@@ -356,33 +360,76 @@ class MailWorker:
             return "прямое (без прокси)"
         return f"{p.get('host')}:{p.get('port')}"
 
-    def _pool_and_order_for(self, acc: Account, slot: int) -> tuple[list, list[int]]:
-        """Build this mailbox's proxy pool + try-order.
+    def _owner_pool(self, owner_id: int) -> list[dict]:
+        """An owner's own proxy inventory as connect-ready dicts (with passwords). Falls
+        back to the config pool for an ownerless mailbox (shouldn't happen post-startup)."""
+        if not owner_id:
+            return [p for p in self._proxy_pool() if p]
+        out: list[dict] = []
+        for row in self.storage.list_proxies(owner_id=owner_id):
+            p = self.storage.get_proxy(row["id"])
+            if p:
+                p = {k: p[k] for k in ("host", "port", "user", "password")}
+                out.append(p)
+        return out
 
-        A manual override (acc.proxy) PINS the mailbox to exactly that IP: pool is just
-        that one proxy, no failover, no home-drift — the user chose it deliberately and
-        will change it himself. Otherwise: direct for direct_hosts, else the shared pool
-        spread across accounts as before."""
+    def _sorted_candidates(self, base: list, exclude_key: tuple | None = None) -> list:
+        """Order candidate IPs least-loaded first so mailboxes spread evenly and the
+        free direct IP fills before proxies; ties prefer direct (None). Respects the
+        per-IP cap only as a sort weight — an all-full pool still returns its least-used
+        IP rather than nothing. `exclude_key` drops the IP we're moving off."""
+        occ = Counter(self._proxy_use.values())
+        cap = max(0, int(getattr(self.config.defaults, "max_boxes_per_ip", 0)))
+
+        def load(p):
+            return occ.get(self._proxy_key(p), 0)
+
+        cands = [p for p in base if self._proxy_key(p) != exclude_key] or base
+        # Order: under-cap IPs first; then the free direct IP before any proxy (so direct
+        # fills first and a freed direct slot pulls a box back off a proxy); then, among
+        # proxies, least-loaded so they spread evenly.
+        cands.sort(key=lambda p: (1 if cap and load(p) >= cap else 0,
+                                  0 if p is None else 1, load(p)))
+        return cands
+
+    def _candidates_for(self, acc: Account) -> list:
+        """This mailbox's ordered IP candidates (concrete proxy dicts / None=direct).
+
+        Pinned (acc.proxy_id, or a legacy free-text acc.proxy) -> exactly that IP, no
+        failover. Auto -> direct IP for direct_hosts plus the owner's proxy inventory,
+        sorted least-loaded-first (so direct fills first, proxies take the overflow)."""
+        if acc.proxy_id:
+            p = self.storage.get_proxy(acc.proxy_id)
+            if p:
+                return [{k: p[k] for k in ("host", "port", "user", "password")}]
+            log.warning("%s: pinned proxy #%s gone — using auto spread", acc.email, acc.proxy_id)
         override = (acc.proxy or "").strip()
         if override:
             d = parse_proxy_line(override)
             if d:
-                return [d], [0]
-            log.warning("%s: bad proxy override %r — ignoring, using auto pool", acc.email, override)
+                return [d]
+            log.warning("%s: bad proxy override %r — ignoring, using auto", acc.email, override)
         direct = acc.imap_host in set(self.config.defaults.direct_hosts or [])
-        pool = [None] if direct else self._proxy_pool()
-        order = self._proxy_order(acc.email, len(pool), slot)
-        return pool, order
+        base: list = [None] if direct else []
+        base += self._owner_pool(acc.owner_id)
+        if not base:
+            base = self._proxy_pool() or [None]
+        return self._sorted_candidates(base)
 
-    def _verify_candidates(self, current_proxy: dict | None, count: int) -> list[dict]:
-        """Other IPs to re-test a failing mailbox on, LEAST-USED first, taken from the
-        shared pool and excluding the IP currently in use. 'Least used' = fewest mailboxes
-        routed through it now, so a probe (and any auto-move) lands on a fresh IP."""
-        from collections import Counter
+    def _pool_and_order_for(self, acc: Account, slot: int) -> tuple[list, list[int]]:
+        """Candidate IPs (already in preference order) + an identity try-order, kept for
+        the account loop. pool[0] is the current best pick under the per-IP cap."""
+        pool = self._candidates_for(acc)
+        return pool, list(range(len(pool)))
 
+    def _verify_candidates(self, acc: Account, current_proxy: dict | None, count: int) -> list[dict]:
+        """Other IPs to re-test a failing mailbox on, LEAST-USED first, from the owner's
+        own proxy inventory (plus the config pool as a fallback) and excluding the IP in
+        use. 'Least used' = fewest mailboxes routed through it now, so a probe lands fresh."""
         cur = self._proxy_key(current_proxy)
         occ = Counter(self._proxy_use.values())
-        cands = [p for p in self._proxy_pool() if p and self._proxy_key(p) != cur]
+        pool = self._owner_pool(acc.owner_id) or [p for p in self._proxy_pool() if p]
+        cands = [p for p in pool if p and self._proxy_key(p) != cur]
         cands.sort(key=lambda p: occ.get(self._proxy_key(p), 0))
         return cands[: max(0, count)]
 
@@ -392,7 +439,7 @@ class MailWorker:
         """Re-test login on up to `count` other low-usage IPs. Returns
         (working_proxy, n_tried); working_proxy is None if none logged in."""
         tried = 0
-        for p in self._verify_candidates(current_proxy, count):
+        for p in self._verify_candidates(acc, current_proxy, count):
             if self._stop.is_set():
                 break
             tried += 1
@@ -408,7 +455,8 @@ class MailWorker:
     async def _account_loop(self, acc: Account, slot: int = 0, jitter: bool = True) -> None:
         # A manual override (acc.proxy) pins to one IP; otherwise direct_hosts (web.de/gmx)
         # connect without a proxy and the rest spread across the shared pool.
-        current_override = (acc.proxy or "").strip()
+        current_pin = (acc.proxy_id, (acc.proxy or "").strip())
+        pinned = bool(acc.proxy_id) or bool(current_pin[1])
         pool, order = self._pool_and_order_for(acc, slot)
         pos = 0
         idx = order[pos] if pool else 0
@@ -423,7 +471,7 @@ class MailWorker:
         idle_timeout = max(self.config.defaults.idle_timeout_seconds, 30)
         verify_n = max(0, int(getattr(self.config.defaults, "verify_ip_count", 3)))
         first = True
-        fails = 0   # consecutive errors -> backoff, and proxy rotation only every 3rd
+        fails = 0   # consecutive errors -> fast retries, then a growing cooldown
         last_home_try = time.time()
         home_retry = max(self.config.defaults.home_retry_seconds, 300)
         secondary: list[str] | None = None   # Spam/Trash, discovered on first connect
@@ -433,8 +481,8 @@ class MailWorker:
         log.info(
             "Watching %s (mode=%s, idle=%s, %s)",
             acc.email, acc.delete_mode, use_idle,
-            f"pinned {self._proxy_label(proxy)}" if current_override
-            else f"proxy #{idx} of {len(pool)}",
+            f"pinned {self._proxy_label(proxy)}" if pinned
+            else f"IP {self._proxy_label(proxy)} ({len(pool)} candidates)",
         )
         # Stagger first connects so many mailboxes don't hit one proxy IP at once
         # on startup (t-online drops a burst from a single IP otherwise).
@@ -443,14 +491,15 @@ class MailWorker:
             await asyncio.sleep(random.uniform(0, jitter_s))
         while not self._stop.is_set():
             try:
-                # Pick up a manual "Сменить IP" change from the menu, even while this
-                # mailbox is stuck failing to connect: re-read it and, if the override
-                # changed, rebuild the pool/client and reconnect immediately.
+                # Pick up a proxy change from the menu (pin to an inventory proxy, or back
+                # to auto), even while this mailbox is stuck failing: re-read it and, if the
+                # pin changed, rebuild the candidates/client and reconnect immediately.
                 fresh = self.storage.get_account_by_id(acc.id)
                 if fresh:
                     acc = fresh
-                if (acc.proxy or "").strip() != current_override:
-                    current_override = (acc.proxy or "").strip()
+                if (acc.proxy_id, (acc.proxy or "").strip()) != current_pin:
+                    current_pin = (acc.proxy_id, (acc.proxy or "").strip())
+                    pinned = bool(acc.proxy_id) or bool(current_pin[1])
                     await self._to_thread(client.close)
                     pool, order = self._pool_and_order_for(acc, slot)
                     pos = 0
@@ -461,11 +510,14 @@ class MailWorker:
                     )
                     self._use_proxy(acc.email, proxy, st)
                     fails = 0
+                    st.fails = 0
+                    st.cooling = False
+                    st.next_retry_at = 0.0
                     st.verified_invalid = False
                     st.verify_note = ""
                     last_home_try = time.time()
                     first = True
-                    log.info("%s: proxy override -> %s", acc.email, self._proxy_label(proxy))
+                    log.info("%s: proxy changed -> %s", acc.email, self._proxy_label(proxy))
 
                 # On the first pass and after any reconnect, wait for a push; a
                 # catch-up fetch of UNSEEN then picks up anything missed meanwhile.
@@ -479,18 +531,20 @@ class MailWorker:
                     await asyncio.sleep(interval)
                     t_wake = time.monotonic()
 
-                # Periodically drift back to the home proxy once it is healthy again,
-                # so an outage never leaves mailboxes permanently off-balance. Gated by
-                # home_retry and confirmed with a REAL login (never the old TCP probe),
-                # so it cannot thrash.
-                if pos != 0 and time.time() - last_home_try >= home_retry:
+                # Periodically rebalance: recompute the best IP under the current per-IP
+                # load (so a freed direct slot pulls an overflow mailbox back off a proxy),
+                # and move there if it differs and a REAL login confirms it. Gated by
+                # home_retry and a login probe, so it cannot thrash. Pinned boxes stay put.
+                if not pinned and time.time() - last_home_try >= home_retry:
                     last_home_try = time.time()
-                    if await self._to_thread(self._can_login, acc, pool[order[0]]):
-                        log.info("%s: home proxy healthy -> returning", acc.email)
+                    pool, order = self._pool_and_order_for(acc, slot)
+                    best = pool[0] if pool else None
+                    if self._proxy_key(best) != self._proxy_key(proxy) and \
+                            await self._to_thread(self._can_login, acc, best):
+                        log.info("%s: rebalance -> %s", acc.email, self._proxy_label(best))
                         await self._to_thread(client.close)
                         pos = 0
-                        idx = order[0]
-                        proxy = pool[idx]
+                        proxy = best
                         client = ImapAccountClient(
                             acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
                         )
@@ -540,6 +594,9 @@ class MailWorker:
                 st.checks += 1
                 st.last_error = ""
                 fails = 0   # a successful cycle clears the failure streak
+                st.fails = 0
+                st.cooling = False
+                st.next_retry_at = 0.0
                 st.verified_invalid = False
                 st.verify_note = ""
                 if min_uid is not None:
@@ -584,16 +641,25 @@ class MailWorker:
                 st.last_error = str(e)
                 await self._to_thread(client.close)
                 fails += 1
-                backoff = min(60, 5 * fails)
-                pinned = bool(current_override)
-                direct = acc.imap_host in set(self.config.defaults.direct_hosts or [])
+                st.fails = fails
+                emsg = str(e).lower()
+                # A connection-level drop (proxy/TLS/throttle: SSL EOF, timeout, reset,
+                # refused) is TRANSIENT — not a dead mailbox. Only an auth-looking error
+                # points at bad credentials and earns a "likely dead" verdict.
+                transient = any(s in emsg for s in (
+                    "eof", "timed out", "timeout", "reset", "refused", "broken pipe",
+                    "connection", "ssl", "socks", "unreachable", "temporarily", "abort",
+                ))
+                fast_n = max(0, int(getattr(self.config.defaults, "fast_retries", 3)))
+                fast_wait = max(1, int(getattr(self.config.defaults, "fast_retry_seconds", 4)))
+                cool_base = max(10, int(getattr(self.config.defaults, "cooldown_base_seconds", 60)))
+                cool_max = max(cool_base, int(getattr(self.config.defaults, "cooldown_max_seconds", 900)))
                 handled = False
 
-                # VERIFICATION (once per failure streak, after the 2nd failure): a
-                # mid-session drop is NOT proof the mailbox is bad, so before any verdict
-                # re-test login on a few OTHER low-usage IPs. This tells a dead mailbox
-                # (fails everywhere) from a dead proxy (works elsewhere).
-                if verify_n and fails == 2:
+                # VERIFICATION — only for an AUTH-looking failure (never a transient drop),
+                # and only for an unpinned box: re-test login on a few other low-usage IPs
+                # to tell a truly dead mailbox from a bad IP, and auto-move if one works.
+                if verify_n and fails == 2 and not transient and not pinned:
                     work_proxy, tried = await self._verify_other_ips(acc, proxy, verify_n)
                     st.verify_checked = tried
                     if work_proxy is not None:
@@ -601,35 +667,19 @@ class MailWorker:
                         st.verify_note = (
                             f"✅ валидна на {self._proxy_label(work_proxy)} — виновата текущая прокся"
                         )
-                        # Auto-move any unpinned mailbox onto the working IP — including a
-                        # direct-host (web.de/gmx): it started direct, but if the direct IP
-                        # is blocked and a proxy actually logged in, fall back to that proxy.
-                        # (Safe: we only move to an IP that passed a real login probe.) A
-                        # pinned box is the user's deliberate choice, left for «Сменить IP».
-                        if not pinned:
-                            pos = next(
-                                (i for i, p in enumerate(pool)
-                                 if self._proxy_key(p) == self._proxy_key(work_proxy)),
-                                0,
-                            )
-                            idx = pos
-                            proxy = work_proxy
-                            client = ImapAccountClient(
-                                acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
-                            )
-                            self._use_proxy(acc.email, proxy, st)
-                            last_home_try = time.time()
-                            fails = 0
-                            handled = True
-                            log.warning(
-                                "%s: auto-moved to working IP %s (direct=%s, was: %s)",
-                                acc.email, self._proxy_label(proxy), direct, st.last_error[:80],
-                            )
-                        else:
-                            log.warning(
-                                "%s: valid on %s but pinned — awaiting manual «Сменить IP»",
-                                acc.email, self._proxy_label(work_proxy),
-                            )
+                        proxy = work_proxy
+                        client = ImapAccountClient(
+                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+                        )
+                        self._use_proxy(acc.email, proxy, st)
+                        last_home_try = time.time()
+                        fails = 0
+                        st.fails = 0
+                        handled = True
+                        log.warning(
+                            "%s: auto-moved to working IP %s (was: %s)",
+                            acc.email, self._proxy_label(proxy), st.last_error[:80],
+                        )
                     elif tried:
                         st.verified_invalid = True
                         st.verify_note = (
@@ -641,29 +691,40 @@ class MailWorker:
                             acc.email, tried,
                         )
 
-                # Fallback proxy rotation (verification off, or unpinned box still failing
-                # on a crowded pool): walk this account's own order every 3rd failure.
-                if not handled and not pinned and len(pool) > 1 and fails % 3 == 0:
-                    pos = (pos + 1) % len(order)
-                    idx = order[pos]
-                    proxy = pool[idx]
-                    last_home_try = time.time()
-                    client = ImapAccountClient(
-                        acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+                # Rotate an unpinned box onto a fresh least-loaded IP under the cap, so a
+                # hot/blocked IP is left behind instead of hammered.
+                if not handled and not pinned:
+                    cands = self._sorted_candidates(
+                        self._candidates_for(acc), exclude_key=self._proxy_key(proxy)
                     )
-                    self._use_proxy(acc.email, proxy, st)
-                    handled = True
-                    log.warning(
-                        "%s: %d consecutive errors (last: %s); trying proxy %s",
-                        acc.email, fails, e, self._proxy_label(proxy),
-                    )
-                if not handled:
-                    log.warning(
-                        "%s loop error: %s; reconnecting on same proxy in %ss",
-                        acc.email, e, backoff,
-                    )
+                    if cands and self._proxy_key(cands[0]) != self._proxy_key(proxy):
+                        proxy = cands[0]
+                        client = ImapAccountClient(
+                            acc.imap_host, acc.imap_port, acc.email, acc.password, proxy=proxy
+                        )
+                        self._use_proxy(acc.email, proxy, st)
+
+                # Tiered wait: a few quick tries (a transient blip usually clears), then a
+                # growing cooldown so a throttled IP actually cools. next_retry_at drives
+                # the "следующая попытка в ..." shown in the bot.
+                if handled:
+                    wait = fast_wait
+                    st.cooling = False
+                elif fails <= fast_n:
+                    wait = fast_wait
+                    st.cooling = False
+                else:
+                    wait = min(cool_max, cool_base * (2 ** (fails - fast_n - 1)))
+                    st.cooling = True
+                st.next_retry_at = time.time() + wait
+                log.warning(
+                    "%s: error (%s); %s, next try in %ss on %s",
+                    acc.email, str(e)[:80],
+                    "cooling down" if st.cooling else "quick retry",
+                    wait, self._proxy_label(proxy),
+                )
                 first = True  # force an immediate catch-up fetch after reconnect
-                await asyncio.sleep(backoff)
+                await asyncio.sleep(wait)
         st.connected = False
         self._proxy_use.pop(acc.email, None)
         await self._to_thread(client.close)

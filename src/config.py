@@ -39,6 +39,17 @@ class Defaults:
     verify_ip_count: int = 3                # when a mailbox fails, re-test login on this many OTHER low-usage
                                             # pool IPs before the verdict (0 = off). Tells "dead mailbox" from
                                             # "dead proxy"; unpinned boxes auto-move to a working low-usage IP.
+    # --- Smart spread across IPs: one IP (the server's own, or a proxy) only holds so
+    # many mailboxes of one provider before it throttles them. Auto boxes fill the least
+    # loaded IP under this cap; the direct server IP is free so it fills first, proxies
+    # take the overflow. 0 = no cap (old behaviour: everything direct / on the pool).
+    max_boxes_per_ip: int = 15
+    # --- Reconnect: a few quick tries (a transient SSL-EOF / brief throttle usually
+    # clears), then the mailbox "rests" with a growing wait so a hot IP cools down.
+    fast_retries: int = 3                   # quick attempts before cooldown
+    fast_retry_seconds: int = 4             # wait between quick attempts
+    cooldown_base_seconds: int = 60         # first rest; doubles each round
+    cooldown_max_seconds: int = 900         # longest rest between attempts
     # IMAP hosts that connect WITHOUT a proxy (work fine from the datacenter and
     # dislike residential proxies, which drop them with SSL EOF). t-online still needs
     # the proxy; web.de/gmx do not.

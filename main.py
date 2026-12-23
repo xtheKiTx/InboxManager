@@ -35,8 +35,29 @@ async def main() -> None:
 
     # Seed admins from config. The FIRST admin claims any mailbox/filter the migration
     # left ownerless, so a previously single-user bot simply becomes that admin's.
+    primary_admin_id = 0
     for i, admin_tg in enumerate(config.telegram.admin_ids):
-        storage.ensure_admin(admin_tg, claim_orphans=(i == 0))
+        uid = storage.ensure_admin(admin_tg, claim_orphans=(i == 0))
+        if i == 0:
+            primary_admin_id = uid
+
+    # Seed the config.json proxies (primary + backups) into the primary admin's own
+    # inventory, so they show up in the bot's «🌐 Прокси» and feed the smart spread.
+    # Idempotent: add_proxy ignores duplicates (unique host:port:user).
+    if primary_admin_id:
+        from src.imap_client import parse_proxy_line
+        seeds = []
+        pc = config.proxy
+        if pc.host:
+            seeds.append({"host": pc.host, "port": pc.port, "user": pc.user or None,
+                          "password": pc.password or None})
+        for line in pc.backups or []:
+            d = parse_proxy_line(str(line))
+            if d:
+                seeds.append(d)
+        for d in seeds:
+            storage.add_proxy(d["host"], int(d["port"]), d.get("user"), d.get("password"),
+                              owner_id=primary_admin_id, label=f"{d['host']}:{d['port']}")
 
     status = StatusRegistry()
     bot = Bot(config.telegram.bot_token)

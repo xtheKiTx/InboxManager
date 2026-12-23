@@ -45,7 +45,8 @@ class Account:
     delete_mode: str
     label: str
     keywords: list[str]                    # per-account extra keywords
-    proxy: str = ""                        # manual proxy override line ("" = auto pool)
+    proxy: str = ""                        # legacy free-text proxy pin ("" = none)
+    proxy_id: int | None = None            # pinned inventory proxy id (None = auto spread)
     filter_id: int | None = None
     filter_name: str | None = None
     filter_senders: list[str] = field(default_factory=list)
@@ -83,7 +84,8 @@ CREATE TABLE IF NOT EXISTS accounts (
     delete_mode  TEXT NOT NULL DEFAULT 'trash',
     label        TEXT NOT NULL DEFAULT '',
     proxy        TEXT NOT NULL DEFAULT '',
-    owner_id     INTEGER
+    owner_id     INTEGER,
+    proxy_id     INTEGER
 );
 CREATE TABLE IF NOT EXISTS keywords (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,6 +106,8 @@ CREATE TABLE IF NOT EXISTS proxies (
     port         INTEGER NOT NULL,
     user         TEXT NOT NULL DEFAULT '',
     password_enc TEXT NOT NULL DEFAULT '',
+    owner_id     INTEGER,
+    label        TEXT NOT NULL DEFAULT '',
     last_status  TEXT NOT NULL DEFAULT '',
     last_checked TEXT NOT NULL DEFAULT '',
     UNIQUE (host, port, user)
@@ -191,6 +195,19 @@ class Storage:
             self._conn.execute("ALTER TABLE archived_accounts ADD COLUMN owner_id INTEGER")
             self._conn.commit()
 
+        # Per-mailbox inventory-proxy pin, and a per-owner proxy inventory. Existing
+        # proxies (from the old web-GUI) are ownerless until ensure_admin() claims them.
+        if "proxy_id" not in cols:
+            self._conn.execute("ALTER TABLE accounts ADD COLUMN proxy_id INTEGER")
+            self._conn.commit()
+        pcols = [r["name"] for r in self._conn.execute("PRAGMA table_info(proxies)")]
+        if "owner_id" not in pcols:
+            self._conn.execute("ALTER TABLE proxies ADD COLUMN owner_id INTEGER")
+            self._conn.commit()
+        if "label" not in pcols:
+            self._conn.execute("ALTER TABLE proxies ADD COLUMN label TEXT NOT NULL DEFAULT ''")
+            self._conn.commit()
+
         # filters used to be UNIQUE(name) and global. Rebuild once to add owner_id and
         # drop the global-name constraint, so two partners may each have a "Клиенты".
         # Ids are preserved, so filter_senders.filter_id stays valid; FK enforcement is
@@ -252,6 +269,7 @@ class Storage:
             self._conn.execute(
                 "UPDATE archived_accounts SET owner_id = ? WHERE owner_id IS NULL", (uid,)
             )
+            self._conn.execute("UPDATE proxies SET owner_id = ? WHERE owner_id IS NULL", (uid,))
             self._conn.execute(
                 "UPDATE emails SET owner_tg = ? WHERE owner_tg = 0", (int(tg_id),)
             )
@@ -323,6 +341,7 @@ class Storage:
         self._conn.execute("DELETE FROM accounts WHERE owner_id = ?", (int(uid),))
         self._conn.execute("DELETE FROM filters WHERE owner_id = ?", (int(uid),))
         self._conn.execute("DELETE FROM archived_accounts WHERE owner_id = ?", (int(uid),))
+        self._conn.execute("DELETE FROM proxies WHERE owner_id = ?", (int(uid),))
         self._conn.execute("DELETE FROM users WHERE id = ?", (int(uid),))
         self._conn.commit()
         return True
@@ -394,9 +413,10 @@ class Storage:
         return cur.rowcount > 0
 
     def set_account_proxy(self, email: str, proxy_line: str | None) -> bool:
-        """Pin a mailbox to a specific proxy line ('' / None = back to the auto pool)."""
+        """Pin a mailbox to a free-text proxy line ('' / None = back to auto). Clears any
+        inventory pin so the two never fight."""
         cur = self._conn.execute(
-            "UPDATE accounts SET proxy = ? WHERE email = ?",
+            "UPDATE accounts SET proxy = ?, proxy_id = NULL WHERE email = ?",
             ((proxy_line or "").strip(), email),
         )
         self._conn.commit()
@@ -479,6 +499,7 @@ class Storage:
         ]
         keys = r.keys()
         proxy = r["proxy"] if "proxy" in keys else ""
+        proxy_id = (r["proxy_id"] if "proxy_id" in keys else None) or None
         owner_id = (r["owner_id"] if "owner_id" in keys else None) or 0
         owner_tg = 0
         if owner_id:
@@ -513,6 +534,7 @@ class Storage:
             label=r["label"],
             keywords=kw,
             proxy=proxy or "",
+            proxy_id=proxy_id,
             filter_id=fid,
             filter_name=fname,
             filter_senders=fsenders,
@@ -677,16 +699,30 @@ class Storage:
         )
         self._conn.commit()
 
-    # ---- proxies --------------------------------------------------------
+    # ---- proxies (per-owner inventory) ----------------------------------
     def add_proxy(self, host: str, port: int, user: str | None = None,
-                  password: str | None = None) -> None:
+                  password: str | None = None, owner_id: int | None = None,
+                  label: str = "") -> int:
+        """Add a proxy to an owner's inventory (idempotent by host:port:user). Returns
+        the row id (existing one if it was already there)."""
         self._conn.execute(
-            "INSERT OR IGNORE INTO proxies (host, port, user, password_enc) VALUES (?, ?, ?, ?)",
-            (host, int(port), user or "", self.cipher.encrypt(password) if password else ""),
+            "INSERT OR IGNORE INTO proxies (host, port, user, password_enc, owner_id, label) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (host, int(port), user or "", self.cipher.encrypt(password) if password else "",
+             int(owner_id) if owner_id else None, label or ""),
         )
         self._conn.commit()
+        r = self._conn.execute(
+            "SELECT id FROM proxies WHERE host = ? AND port = ? AND user = ?",
+            (host, int(port), user or ""),
+        ).fetchone()
+        return int(r["id"]) if r else 0
 
     def remove_proxy(self, proxy_id: int) -> bool:
+        # Unpin any mailbox that pointed here so it falls back to auto spread.
+        self._conn.execute(
+            "UPDATE accounts SET proxy_id = NULL WHERE proxy_id = ?", (int(proxy_id),)
+        )
         cur = self._conn.execute("DELETE FROM proxies WHERE id = ?", (int(proxy_id),))
         self._conn.commit()
         if self.get_setting("active_proxy_id") == str(proxy_id):
@@ -694,28 +730,45 @@ class Storage:
             self._conn.commit()
         return cur.rowcount > 0
 
-    def list_proxies(self) -> list[dict]:
-        rows = self._conn.execute("SELECT * FROM proxies ORDER BY id").fetchall()
-        return [
-            {
+    def list_proxies(self, owner_id: int | None = None) -> list[dict]:
+        """Proxies in inventory, or just one owner's. The worker calls per owner; the
+        web-GUI calls with no owner and sees all (back-compat)."""
+        q = "SELECT * FROM proxies"
+        vals: list[object] = []
+        if owner_id is not None:
+            q += " WHERE owner_id = ?"; vals.append(int(owner_id))
+        q += " ORDER BY id"
+        rows = self._conn.execute(q, vals).fetchall()
+        keys = rows[0].keys() if rows else []
+        out = []
+        for r in rows:
+            pins = self._conn.execute(
+                "SELECT COUNT(*) c FROM accounts WHERE proxy_id = ?", (r["id"],)
+            ).fetchone()["c"]
+            out.append({
                 "id": r["id"],
                 "host": r["host"],
                 "port": r["port"],
                 "user": r["user"] or None,
+                "label": (r["label"] if "label" in keys else "") or "",
+                "owner_id": (r["owner_id"] if "owner_id" in keys else None) or 0,
                 "has_pass": bool(r["password_enc"]),
+                "pins": pins,
                 "last_status": r["last_status"],
                 "last_checked": r["last_checked"],
-            }
-            for r in rows
-        ]
+            })
+        return out
 
     def _proxy_dict(self, r: sqlite3.Row) -> dict:
+        keys = r.keys()
         return {
             "id": r["id"],
             "host": r["host"],
             "port": r["port"],
             "user": r["user"] or None,
             "password": self.cipher.decrypt(r["password_enc"]) if r["password_enc"] else None,
+            "owner_id": (r["owner_id"] if "owner_id" in keys else None) or 0,
+            "label": (r["label"] if "label" in keys else "") or "",
         }
 
     def get_proxy(self, proxy_id: int) -> dict | None:
@@ -723,6 +776,22 @@ class Storage:
             "SELECT * FROM proxies WHERE id = ?", (int(proxy_id),)
         ).fetchone()
         return self._proxy_dict(r) if r else None
+
+    def proxy_owner(self, proxy_id: int) -> int:
+        r = self._conn.execute(
+            "SELECT owner_id FROM proxies WHERE id = ?", (int(proxy_id),)
+        ).fetchone()
+        return (r["owner_id"] or 0) if r else 0
+
+    def set_account_proxy_id(self, email: str, proxy_id: int | None) -> bool:
+        """Pin a mailbox to an inventory proxy, or None = auto spread. Clears any legacy
+        free-text pin so the two mechanisms never fight."""
+        cur = self._conn.execute(
+            "UPDATE accounts SET proxy_id = ?, proxy = '' WHERE email = ?",
+            (int(proxy_id) if proxy_id else None, email),
+        )
+        self._conn.commit()
+        return cur.rowcount > 0
 
     def set_proxy_status(self, proxy_id: int, status: str) -> None:
         self._conn.execute(

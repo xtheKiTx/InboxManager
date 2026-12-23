@@ -86,9 +86,10 @@ def main_menu_kb(is_admin: bool = False) -> InlineKeyboardMarkup:
             InlineKeyboardButton(text="📬 Список почт", callback_data="menu:accounts"),
         ],
         [
+            InlineKeyboardButton(text="🌐 Прокси", callback_data="menu:proxies"),
             InlineKeyboardButton(text="🗄 Архив", callback_data="menu:archive"),
-            InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:home"),
         ],
+        [InlineKeyboardButton(text="🔄 Обновить", callback_data="menu:home")],
     ]
     if is_admin:
         rows.insert(0, [InlineKeyboardButton(text="👑 Партнёры", callback_data="adm:home")])
@@ -103,6 +104,7 @@ BTN_FILTERS = "🧩 Фильтры"
 BTN_ARCHIVE = "🗄 Архив"
 BTN_STATUS = "📶 Статус"
 BTN_TRAFFIC = "📊 Трафик"
+BTN_PROXIES = "🌐 Прокси"
 BTN_HOME = "🏠 Меню"
 
 MENU_BAR_HINT = "⌨️ Быстрые кнопки снизу — всегда под рукой 👇"
@@ -119,7 +121,7 @@ def reply_menu_kb(is_admin: bool = False) -> ReplyKeyboardMarkup:
         [KeyboardButton(text=BTN_ADD), KeyboardButton(text=BTN_LIST)],
         [KeyboardButton(text=BTN_FILTERS), KeyboardButton(text=BTN_ARCHIVE)],
         [KeyboardButton(text=BTN_STATUS), KeyboardButton(text=BTN_TRAFFIC)],
-        [KeyboardButton(text=BTN_HOME)],
+        [KeyboardButton(text=BTN_PROXIES), KeyboardButton(text=BTN_HOME)],
     ]
     if is_admin:
         keyboard.append([KeyboardButton(text=BTN_PARTNERS)])
@@ -357,6 +359,7 @@ _MODE_NAMES = {"permanent": "🔴 перманентно", "trash": "🗑 в к�
 
 class ProxyFlow(StatesGroup):
     paste = State()      # typing a custom proxy line for one mailbox (acc_id in FSM data)
+    add = State()        # typing proxy line(s) to add to the owner's inventory
 
 
 def _proxy_line(host: str, port, user: str | None, pw: str | None) -> str:
@@ -370,6 +373,18 @@ def _proxy_short(line: str) -> str:
     """Human label for a stored proxy line — host:port only (password hidden)."""
     d = parse_proxy_line((line or "").strip())
     return f"{d['host']}:{d['port']}" if d else (line or "").strip()
+
+
+def _account_proxy_label(storage: Storage, a) -> str:
+    """How a mailbox's IP assignment reads in the menu: a pinned inventory proxy, a
+    legacy free-text pin, or auto (smart spread)."""
+    if a.proxy_id:
+        p = storage.get_proxy(a.proxy_id)
+        base = f"{p['host']}:{p['port']}" if p else f"#{a.proxy_id}"
+        return base + " (закреплён)"
+    if (a.proxy or "").strip():
+        return _proxy_short(a.proxy) + " (закреплён)"
+    return "авто"
 
 
 def _override_choices(config: Config) -> list[dict]:
@@ -415,6 +430,19 @@ def _ago(ts: int | None) -> str:
     return f"{sec // 86400} дн назад"
 
 
+def _retry_hint(s) -> str:
+    """Note for a disconnected, cooling-down mailbox: when the next reconnect is due."""
+    if not s or s.connected or not getattr(s, "next_retry_at", 0):
+        return ""
+    sec = int(s.next_retry_at - time.time())
+    when = datetime.fromtimestamp(s.next_retry_at).strftime("%H:%M:%S")
+    tag = "⏳ отлёживается" if getattr(s, "cooling", False) else "🔁 быстрый повтор"
+    if sec <= 0:
+        return f"{tag}, попытка сейчас"
+    human = f"{sec // 60} мин" if sec >= 60 else f"{sec} сек"
+    return f"{tag}, след. попытка в {when} (через {human})"
+
+
 def accounts_view(storage: Storage, owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
     accs = storage.get_accounts(owner_id=owner_id)
     if not accs:
@@ -451,7 +479,7 @@ def account_detail_view(storage: Storage, acc_id: int, status=None, owner_id: in
     last = _ago(storage.last_email_at(a.email))
     flt = a.filter_name or "—"
     extra = ", ".join(a.keywords) if a.keywords else "—"
-    prox = _proxy_short(a.proxy) if (a.proxy or "").strip() else "авто (общий пул)"
+    prox = _account_proxy_label(storage, a)
     # Live connection line (from the worker's status registry, if available)
     s = _account_status(status, a.email)
     conn_lines = ""
@@ -463,6 +491,9 @@ def account_detail_view(storage: Storage, acc_id: int, status=None, owner_id: in
             conn_lines += f"\n   ошибка: {html.escape(s.last_error[:120])}"
         if s.verify_note:
             conn_lines += f"\n   проверка: {html.escape(s.verify_note)}"
+        hint = _retry_hint(s)
+        if hint:
+            conn_lines += f"\n   {html.escape(hint)}"
     text = (
         f"📬 <b>{html.escape(a.email)}</b>\n"
         f"<code>{html.escape(a.email)}:{html.escape(a.password)}</code>\n\n"
@@ -477,7 +508,7 @@ def account_detail_view(storage: Storage, acc_id: int, status=None, owner_id: in
     )
     rows = [
         [InlineKeyboardButton(text="📖 Посмотреть письма", callback_data=f"acc:emails:{a.id}")],
-        [InlineKeyboardButton(text=f"🌐 Сменить IP ({prox})", callback_data=f"acc:proxy:{a.id}")],
+        [InlineKeyboardButton(text=f"🌐 Прокси: {prox}", callback_data=f"acc:proxy:{a.id}")],
         [
             InlineKeyboardButton(
                 text=f"🔁 Режим: {_MODE_NAMES.get(a.delete_mode, a.delete_mode)}",
@@ -508,31 +539,54 @@ def account_proxy_view(storage: Storage, config: Config, acc_id: int, owner_id: 
     a = _owned_account(storage, acc_id, owner_id)
     if not a:
         return None
-    cur = (a.proxy or "").strip()
-    cur_lbl = _proxy_short(cur) if cur else "авто (общий пул)"
-    choices = _override_choices(config)
+    cur_lbl = _account_proxy_label(storage, a)
+    proxies = storage.list_proxies(owner_id=owner_id)
     text = (
-        f"🌐 <b>IP для {html.escape(a.email)}</b>\n\n"
+        f"🌐 <b>Прокси для {html.escape(a.email)}</b>\n\n"
         f"Сейчас: <b>{html.escape(cur_lbl)}</b>\n\n"
-        "Выбери IP из пула, вставь свою строку прокси, или верни «Авто».\n"
+        "• <b>Авто</b> — бот сам ставит ящик на наименее загруженный IP под лимитом "
+        "(прямой IP сервера заполняется первым, прокси берут перелив).\n"
+        "• Либо закрепи конкретный прокси из своих.\n\n"
         "Смена применяется на лету — ящик переподключится на новом IP."
     )
     rows: list[list[InlineKeyboardButton]] = [
-        [InlineKeyboardButton(text="🔀 Авто (общий пул)", callback_data=f"acc:pxauto:{a.id}")]
+        [InlineKeyboardButton(text=("✅ " if not a.proxy_id and not (a.proxy or '').strip() else "")
+                              + "🔀 Авто (умное распределение)", callback_data=f"acc:pxauto:{a.id}")]
     ]
-    for i, c in enumerate(choices):
-        mark = "✅ " if cur and _proxy_short(cur) == c["label"] else ""
-        tag = f" · {c['tag']}" if c["tag"] else ""
-        rows.append(
-            [InlineKeyboardButton(
-                text=f"{mark}{c['label']}{tag}", callback_data=f"acc:px:{a.id}:{i}"
-            )]
-        )
-    rows.append([InlineKeyboardButton(text="➕ Вставить прокси", callback_data=f"acc:pxpaste:{a.id}")])
+    for p in proxies:
+        mark = "✅ " if a.proxy_id == p["id"] else ""
+        lbl = p["label"] or f"{p['host']}:{p['port']}"
+        rows.append([InlineKeyboardButton(
+            text=f"{mark}{lbl} · почт: {p['pins']}", callback_data=f"acc:pxset:{a.id}:{p['id']}"
+        )])
+    rows.append([InlineKeyboardButton(text="➕ Вставить разовую строку", callback_data=f"acc:pxpaste:{a.id}")])
+    rows.append([InlineKeyboardButton(text="🌐 Управлять прокси", callback_data="menu:proxies")])
     rows.append([InlineKeyboardButton(text="⬅ К ящику", callback_data=f"acc:open:{a.id}")])
-    if not choices:
-        text += "\n\n⚠️ В пуле нет прокси (config.json → proxy/backups). Можно вставить свою строку."
+    if not proxies:
+        text += "\n\n⚠️ У тебя нет прокси. Добавь их в «🌐 Управлять прокси» — тогда сможешь закрепить."
     return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def proxies_view(storage: Storage, owner_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """A owner's proxy inventory: each with how many of their mailboxes use it."""
+    proxies = storage.list_proxies(owner_id=owner_id)
+    lines = ["🌐 <b>Мои прокси</b>\n"]
+    if not proxies:
+        lines.append("Пока пусто. Добавь прокси строкой <code>host:port:user:pass</code> "
+                     "(можно несколько, по одной в строке).")
+    else:
+        lines.append(f"Всего: {len(proxies)}. Нажми, чтобы удалить.\n")
+        for p in proxies:
+            lbl = p["label"] or f"{p['host']}:{p['port']}"
+            st = f" · {p['last_status']}" if p["last_status"] else ""
+            lines.append(f"• <b>{html.escape(lbl)}</b> — почт: {p['pins']}{html.escape(st)}")
+    rows = [[InlineKeyboardButton(text="➕ Добавить прокси", callback_data="px:add")]]
+    for p in proxies:
+        lbl = p["label"] or f"{p['host']}:{p['port']}"
+        rows.append([InlineKeyboardButton(text=f"🗑 {lbl} (почт: {p['pins']})",
+                                          callback_data=f"px:del:{p['id']}")])
+    rows.append([InlineKeyboardButton(text="🏠 Меню", callback_data="menu:home")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def account_delkw_view(storage: Storage, acc_id: int, owner_id: int):
@@ -801,6 +855,9 @@ def build_router(
             line = f"{s.email}: {state}, проверок {s.checks}, последняя {ago}"
             if s.last_error:
                 line += f"\n   ошибка: {s.last_error[:120]}"
+            hint = _retry_hint(s)
+            if hint:
+                line += f"\n   {hint}"
             lines.append(line)
         await message.answer("\n".join(lines))
 
@@ -860,6 +917,12 @@ def build_router(
     async def rb_traffic(message: Message, state: FSMContext) -> None:
         await state.clear()
         await send_traffic(message, message)
+
+    @router.message(F.text == BTN_PROXIES)
+    async def rb_proxies(message: Message, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = proxies_view(storage, oid(message))
+        await message.answer(text, reply_markup=kb, parse_mode="HTML")
 
     @router.message(F.text == BTN_PARTNERS)
     async def rb_partners(message: Message, state: FSMContext) -> None:
@@ -1459,27 +1522,30 @@ def build_router(
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
-        storage.set_account_proxy(a.email, "")
-        await cq.answer("Авто (общий пул)")
-        v = account_detail_view(storage, acc_id, status, oid(cq))
+        storage.set_account_proxy_id(a.email, None)
+        kick()
+        await cq.answer("Авто — умное распределение")
+        v = account_proxy_view(storage, config, acc_id, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
-    @router.callback_query(F.data.startswith("acc:px:"))
-    async def cb_acc_px(cq: CallbackQuery) -> None:
-        _, _, acc_id_s, idx_s = cq.data.split(":")
-        acc_id, i = int(acc_id_s), int(idx_s)
+    @router.callback_query(F.data.startswith("acc:pxset:"))
+    async def cb_acc_pxset(cq: CallbackQuery) -> None:
+        _, _, acc_id_s, pid_s = cq.data.split(":")
+        acc_id, pid = int(acc_id_s), int(pid_s)
         a = _owned_account(storage, acc_id, oid(cq))
         if not a:
             await cq.answer("Ящик не найден", show_alert=True)
             return
-        choices = _override_choices(config)
-        if not (0 <= i < len(choices)):
-            await cq.answer("Прокси не найдена", show_alert=True)
+        # Only let an owner pin to a proxy that is their own.
+        if storage.proxy_owner(pid) != oid(cq):
+            await cq.answer("Прокси не найден", show_alert=True)
             return
-        storage.set_account_proxy(a.email, choices[i]["line"])
-        await cq.answer(f"IP: {choices[i]['label']}")
-        v = account_detail_view(storage, acc_id, status, oid(cq))
+        storage.set_account_proxy_id(a.email, pid)
+        kick()
+        p = storage.get_proxy(pid)
+        await cq.answer(f"Закреплён: {p['host']}:{p['port']}" if p else "Закреплён")
+        v = account_proxy_view(storage, config, acc_id, oid(cq))
         if v:
             await _safe_edit(cq, v[0], v[1])
 
@@ -1522,6 +1588,7 @@ def build_router(
             )
             return
         storage.set_account_proxy(a.email, line)
+        kick()
         await state.clear()
         v = account_detail_view(storage, acc_id, status, oid(message))
         if v:
@@ -1529,6 +1596,62 @@ def build_router(
                 f"✅ IP назначен: {html.escape(_proxy_short(line))}\n\n{v[0]}",
                 reply_markup=v[1], parse_mode="HTML",
             )
+
+    # ---- Proxy inventory (per owner) ----
+    @router.callback_query(F.data == "menu:proxies")
+    async def cb_proxies(cq: CallbackQuery, state: FSMContext) -> None:
+        await state.clear()
+        text, kb = proxies_view(storage, oid(cq))
+        await cq.answer()
+        await _safe_edit(cq, text, kb)
+
+    @router.callback_query(F.data == "px:add")
+    async def cb_px_add(cq: CallbackQuery, state: FSMContext) -> None:
+        await state.set_state(ProxyFlow.add)
+        await cq.answer()
+        await cq.message.edit_text(
+            "Пришли прокси (socks5), по одной в строке:\n"
+            "<code>host:port</code> или <code>host:port:user:pass</code>\n\n"
+            "Можно сразу несколько строк. Сообщение удалю после разбора.",
+            reply_markup=_back_kb("menu:proxies"), parse_mode="HTML",
+        )
+
+    @router.message(ProxyFlow.add)
+    async def px_add_input(message: Message, state: FSMContext) -> None:
+        raw = message.text or ""
+        try:
+            await message.delete()  # may hold proxy credentials
+        except Exception:
+            pass
+        me = oid(message)
+        added, bad = 0, 0
+        for ln in raw.splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            d = parse_proxy_line(ln)
+            if not d:
+                bad += 1
+                continue
+            storage.add_proxy(d["host"], d["port"], d.get("user"), d.get("password"),
+                              owner_id=me, label=f"{d['host']}:{d['port']}")
+            added += 1
+        await state.clear()
+        text, kb = proxies_view(storage, me)
+        note = f"✅ Добавлено: {added}" + (f", не разобрал: {bad}" if bad else "")
+        await message.answer(f"{note}\n\n{text}", reply_markup=kb, parse_mode="HTML")
+
+    @router.callback_query(F.data.startswith("px:del:"))
+    async def cb_px_del(cq: CallbackQuery) -> None:
+        pid = int(cq.data.split(":")[2])
+        if storage.proxy_owner(pid) != oid(cq):
+            await cq.answer("Прокси не найден", show_alert=True)
+            return
+        storage.remove_proxy(pid)
+        kick()  # mailboxes pinned here fell back to auto -> re-spread
+        await cq.answer("Удалён")
+        text, kb = proxies_view(storage, oid(cq))
+        await _safe_edit(cq, text, kb)
 
     @router.callback_query(F.data.startswith("acc:delkw:"))
     async def cb_acc_delkw(cq: CallbackQuery) -> None:
