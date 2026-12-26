@@ -33,5 +33,13 @@
   "storage": {
     "db_path": "data/inbox_manager.db",
     "key_path": "secret.key"
+  },
+  "api": {
+    "enabled": false,
+    "token": "",
+    "host": "0.0.0.0",
+    "port": 8443,
+    "tls_cert": "api_cert.pem",
+    "tls_key": "api_key.pem"
   }
 }

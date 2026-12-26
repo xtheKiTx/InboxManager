@@ -85,11 +85,25 @@ class ProxyConfig:
 
 
 @dataclass
+class ApiConfig:
+    """Local HTTP control API for external apps (e.g. Client Combine). Off by default.
+    Listens with TLS when tls_cert/tls_key are set; meant to sit behind HTTPS so mail
+    passwords never cross the wire in the clear."""
+    enabled: bool = False
+    token: str = ""                     # Bearer token; empty => API refuses every request
+    host: str = "0.0.0.0"
+    port: int = 8443
+    tls_cert: str = ""                  # path to PEM cert (relative to config dir), "" = plain HTTP
+    tls_key: str = ""                   # path to PEM private key
+
+
+@dataclass
 class Config:
     telegram: TelegramConfig
     defaults: Defaults
     storage: StorageConfig
     proxy: ProxyConfig
+    api: ApiConfig
     base_dir: Path
 
     @property
@@ -124,5 +138,6 @@ def load_config(path: str | Path = "config.json") -> Config:
         defaults=Defaults(**{**Defaults().__dict__, **raw.get("defaults", {})}),
         storage=StorageConfig(**{**StorageConfig().__dict__, **raw.get("storage", {})}),
         proxy=ProxyConfig(**{**ProxyConfig().__dict__, **raw.get("proxy", {})}),
+        api=ApiConfig(**{**ApiConfig().__dict__, **raw.get("api", {})}),
         base_dir=base_dir,
     )

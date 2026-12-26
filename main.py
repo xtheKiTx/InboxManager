@@ -14,6 +14,7 @@ from aiogram.types import BotCommand
 
 from src.config import load_config
 from src.crypto import Cipher
+from src.http_api import build_api_app
 from src.storage import Storage
 from src.telegram_bot import build_gate_router, build_router
 from src.worker import HeartbeatService, MailWorker, ResendService, StatusRegistry
@@ -73,6 +74,31 @@ async def main() -> None:
     dp.include_router(build_gate_router(storage, config))
 
     worker_task = asyncio.create_task(worker.run())
+
+    # Optional local control API (Client Combine). Started only when enabled AND a token
+    # is set; listens with TLS when a cert/key pair is configured. Shares `storage` and
+    # `worker.kick` so a mailbox taken into work is picked up immediately.
+    api_runner = None
+    if config.api.enabled and config.api.token:
+        import ssl as _ssl
+
+        from aiohttp import web
+
+        api_app = build_api_app(storage, config, primary_admin_id, kick=worker.kick)
+        api_runner = web.AppRunner(api_app)
+        await api_runner.setup()
+        ctx = None
+        cert = (config.base_dir / config.api.tls_cert) if config.api.tls_cert else None
+        key = (config.base_dir / config.api.tls_key) if config.api.tls_key else None
+        if cert and key and cert.exists() and key.exists():
+            ctx = _ssl.create_default_context(_ssl.Purpose.CLIENT_AUTH)
+            ctx.load_cert_chain(str(cert), str(key))
+        elif cert or key:
+            log.warning("API TLS cert/key configured but missing on disk — starting WITHOUT TLS")
+        site = web.TCPSite(api_runner, config.api.host, config.api.port, ssl_context=ctx)
+        await site.start()
+        log.info("HTTP API listening on %s:%s (TLS=%s)", config.api.host, config.api.port, bool(ctx))
+
     heartbeat = HeartbeatService(bot, storage, config, status)
     heartbeat_task = asyncio.create_task(heartbeat.run())
     resender = ResendService(bot, storage, config)
@@ -92,6 +118,8 @@ async def main() -> None:
         worker.stop()
         heartbeat.stop()
         resender.stop()
+        if api_runner is not None:
+            await api_runner.cleanup()
         worker_task.cancel()
         heartbeat_task.cancel()
         resend_task.cancel()
