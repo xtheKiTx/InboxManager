@@ -194,6 +194,55 @@ def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None) -
             kick()
         return web.json_response({"ok": True, "status": "archived"})
 
+    # -- letters caught for ONE mailbox (metadata only) ---------------------
+    async def emails_list(request):
+        email = str(request.query.get("email") or "").strip().lower()
+        try:
+            limit = int(request.query.get("limit") or 100)
+        except (TypeError, ValueError):
+            limit = 100
+        limit = max(1, min(limit, 500))
+        acc = storage.get_account(email)
+        if not acc or (acc.owner_id and acc.owner_id != admin_uid):
+            return web.json_response({"ok": False, "error": "ящик не найден"}, status=404)
+        rows = storage.list_emails(email, limit)
+        out = [{
+            "id": r.get("id"),
+            "from": r.get("from_addr") or "",
+            "subject": r.get("subject") or "",
+            "date": r.get("date_str") or "",
+            "received_at": r.get("received_at"),
+            "has_body": bool(r.get("html_path")),
+        } for r in rows]
+        return web.json_response({"ok": True, "email": email, "emails": out})
+
+    # -- body (exported HTML) of one letter ---------------------------------
+    async def email_body(request):
+        try:
+            eid = int(request.query.get("id") or 0)
+        except (TypeError, ValueError):
+            eid = 0
+        row = storage.get_email(eid) if eid else None
+        if not row:
+            return web.json_response({"ok": False, "error": "письмо не найдено"}, status=404)
+        # owner scope: the letter's mailbox must belong to this admin
+        acc = storage.get_account(row.get("email") or "")
+        if not acc or (acc.owner_id and acc.owner_id != admin_uid):
+            return web.json_response({"ok": False, "error": "нет доступа"}, status=403)
+        html = ""
+        path = row.get("html_path") or ""
+        if path:
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    html = fh.read()
+            except Exception as e:  # noqa: BLE001
+                log.warning("email body read failed id=%s: %s", eid, e)
+        return web.json_response({
+            "ok": True, "id": eid, "email": row.get("email") or "",
+            "from": row.get("from_addr") or "", "subject": row.get("subject") or "",
+            "date": row.get("date_str") or "", "html": html,
+        })
+
     app = web.Application(middlewares=[auth_mw])
     app.add_routes([
         web.get("/api/health", health),
@@ -203,5 +252,7 @@ def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None) -
         web.post("/api/mailbox/filter", set_filter),
         web.post("/api/mailbox/enabled", set_enabled),
         web.post("/api/mailbox/remove", remove),
+        web.get("/api/emails", emails_list),
+        web.get("/api/email", email_body),
     ])
     return app
