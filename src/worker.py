@@ -486,7 +486,10 @@ class MailWorker:
             return {"ok": True, "any_ok": False, "results": [], "total": 0}
 
         async def one(p):
-            ok = await self._to_thread(self._can_login, acc, p)
+            try:
+                ok = await asyncio.wait_for(self._to_thread(self._can_login, acc, p), timeout=20)
+            except asyncio.TimeoutError:
+                ok = False   # зависший/мёртвый IP не держит весь ответ
             return {"ip": self._proxy_label(p), "ok": bool(ok)}
 
         results = await asyncio.gather(*[one(p) for p in cands])
