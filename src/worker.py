@@ -370,13 +370,19 @@ class MailWorker:
             return "прямое (без прокси)"
         return f"{p.get('host')}:{p.get('port')}"
 
-    def _owner_pool(self, owner_id: int) -> list[dict]:
+    def _owner_pool(self, owner_id: int, roles: tuple = ("mailbox",)) -> list[dict]:
         """An owner's own proxy inventory as connect-ready dicts (with passwords). Falls
-        back to the config pool for an ownerless mailbox (shouldn't happen post-startup)."""
+        back to the config pool for an ownerless mailbox (shouldn't happen post-startup).
+
+        `roles` filters by назначение: default ("mailbox",) is the normal spread pool;
+        role 'invalid' proxies are spare IPs used ONLY when re-testing a failing mailbox
+        (see _verify_candidates), so they never join the healthy-box spread."""
         if not owner_id:
             return [p for p in self._proxy_pool() if p]
         out: list[dict] = []
         for row in self.storage.list_proxies(owner_id=owner_id):
+            if roles is not None and (row.get("role") or "mailbox") not in roles:
+                continue
             p = self.storage.get_proxy(row["id"])
             if p:
                 p = {k: p[k] for k in ("host", "port", "user", "password")}
@@ -438,7 +444,8 @@ class MailWorker:
         use. 'Least used' = fewest mailboxes routed through it now, so a probe lands fresh."""
         cur = self._proxy_key(current_proxy)
         occ = Counter(self._proxy_use.values())
-        pool = self._owner_pool(acc.owner_id) or [p for p in self._proxy_pool() if p]
+        # Проблемный ящик перепроверяем и на обычных IP, и на запасных «для невалидных».
+        pool = self._owner_pool(acc.owner_id, roles=("mailbox", "invalid")) or [p for p in self._proxy_pool() if p]
         cands = [p for p in pool if p and self._proxy_key(p) != cur]
         cands.sort(key=lambda p: occ.get(self._proxy_key(p), 0))
         return cands[: max(0, count)]

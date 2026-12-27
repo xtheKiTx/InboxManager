@@ -231,6 +231,12 @@ class Storage:
         if "label" not in pcols:
             self._conn.execute("ALTER TABLE proxies ADD COLUMN label TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
+        if "role" not in pcols:
+            # Назначение прокси: 'mailbox' — обычный пул для подключения ящиков (и всё
+            # легаси по умолчанию), 'invalid' — запасные IP только для перепроверки
+            # проблемных ящиков (в обычный спред не попадают).
+            self._conn.execute("ALTER TABLE proxies ADD COLUMN role TEXT NOT NULL DEFAULT 'mailbox'")
+            self._conn.commit()
 
         # filters used to be UNIQUE(name) and global. Rebuild once to add owner_id and
         # drop the global-name constraint, so two partners may each have a "Клиенты".
@@ -733,21 +739,31 @@ class Storage:
     # ---- proxies (per-owner inventory) ----------------------------------
     def add_proxy(self, host: str, port: int, user: str | None = None,
                   password: str | None = None, owner_id: int | None = None,
-                  label: str = "") -> int:
+                  label: str = "", role: str = "mailbox") -> int:
         """Add a proxy to an owner's inventory (idempotent by host:port:user). Returns
-        the row id (existing one if it was already there)."""
+        the row id (existing one if it was already there). Re-adding an existing proxy
+        with a different role moves it to that role (so categories can be reassigned)."""
+        role = role if role in ("mailbox", "invalid") else "mailbox"
         self._conn.execute(
-            "INSERT OR IGNORE INTO proxies (host, port, user, password_enc, owner_id, label) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO proxies (host, port, user, password_enc, owner_id, label, role) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (host, int(port), user or "", self.cipher.encrypt(password) if password else "",
-             int(owner_id) if owner_id else None, label or ""),
+             int(owner_id) if owner_id else None, label or "", role),
         )
-        self._conn.commit()
         r = self._conn.execute(
             "SELECT id FROM proxies WHERE host = ? AND port = ? AND user = ?",
             (host, int(port), user or ""),
         ).fetchone()
-        return int(r["id"]) if r else 0
+        pid = int(r["id"]) if r else 0
+        if pid:
+            # обновить роль (и пароль, если прислали) у уже существующего
+            if password:
+                self._conn.execute("UPDATE proxies SET role = ?, password_enc = ? WHERE id = ?",
+                                   (role, self.cipher.encrypt(password), pid))
+            else:
+                self._conn.execute("UPDATE proxies SET role = ? WHERE id = ?", (role, pid))
+        self._conn.commit()
+        return pid
 
     def remove_proxy(self, proxy_id: int) -> bool:
         # Unpin any mailbox that pointed here so it falls back to auto spread.
@@ -782,6 +798,7 @@ class Storage:
                 "port": r["port"],
                 "user": r["user"] or None,
                 "label": (r["label"] if "label" in keys else "") or "",
+                "role": (r["role"] if "role" in keys else "mailbox") or "mailbox",
                 "owner_id": (r["owner_id"] if "owner_id" in keys else None) or 0,
                 "has_pass": bool(r["password_enc"]),
                 "pins": pins,
@@ -800,6 +817,7 @@ class Storage:
             "password": self.cipher.decrypt(r["password_enc"]) if r["password_enc"] else None,
             "owner_id": (r["owner_id"] if "owner_id" in keys else None) or 0,
             "label": (r["label"] if "label" in keys else "") or "",
+            "role": (r["role"] if "role" in keys else "mailbox") or "mailbox",
         }
 
     def get_proxy(self, proxy_id: int) -> dict | None:
