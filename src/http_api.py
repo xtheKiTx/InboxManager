@@ -36,7 +36,16 @@ def _attach_first_filter(storage: Storage, owner_id: int, email: str) -> str | N
     return filters[0]["name"]
 
 
-def _mailbox_view(storage: Storage, acc) -> dict:
+def _mailbox_view(storage: Storage, acc, st=None) -> dict:
+    # Живой статус подключения из воркера (StatusRegistry): как в боте.
+    if not acc.enabled:
+        conn = "off"
+    elif st is None:
+        conn = "wait"          # включён, но воркер ещё не доложил (только стартовал)
+    elif st.connected:
+        conn = "ok"
+    else:
+        conn = "err"
     return {
         "email": acc.email,
         "enabled": bool(acc.enabled),
@@ -47,10 +56,16 @@ def _mailbox_view(storage: Storage, acc) -> dict:
         "security": acc.security,
         "emails": storage.count_emails(acc.email),
         "last_email_at": storage.last_email_at(acc.email),
+        "conn": conn,
+        "connected": bool(getattr(st, "connected", False)) if st else False,
+        "last_ok": int(st.last_ok) if (st and getattr(st, "last_ok", 0)) else None,
+        "last_error": (getattr(st, "last_error", "") or "") if st else "",
+        "verify_note": (getattr(st, "verify_note", "") or "") if st else "",
+        "ip": (getattr(st, "proxy_label", "") or "") if st else "",
     }
 
 
-def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None) -> web.Application:
+def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None, status=None) -> web.Application:
     token = (config.api.token or "").strip()
 
     @web.middleware
@@ -142,7 +157,8 @@ def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None) -
     # -- list mailboxes -----------------------------------------------------
     async def mailboxes(request):
         accs = storage.get_accounts(owner_id=admin_uid)
-        return web.json_response({"ok": True, "mailboxes": [_mailbox_view(storage, a) for a in accs]})
+        smap = {s.email: s for s in (status.all() if status else [])}
+        return web.json_response({"ok": True, "mailboxes": [_mailbox_view(storage, a, smap.get(a.email)) for a in accs]})
 
     # -- list filters -------------------------------------------------------
     async def filters(request):
