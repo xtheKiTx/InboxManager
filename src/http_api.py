@@ -67,7 +67,7 @@ def _mailbox_view(storage: Storage, acc, st=None) -> dict:
     }
 
 
-def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None, status=None) -> web.Application:
+def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None, status=None, worker=None) -> web.Application:
     token = (config.api.token or "").strip()
 
     @web.middleware
@@ -212,6 +212,32 @@ def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None, s
             kick()
         return web.json_response({"ok": True, "status": "archived"})
 
+    # -- force reconnect one mailbox ---------------------------------------
+    async def reconnect(request):
+        data = await _body(request)
+        email = str(data.get("email") or "").strip().lower()
+        acc = storage.get_account(email)
+        if not acc or (acc.owner_id and acc.owner_id != admin_uid):
+            return web.json_response({"ok": False, "error": "ящик не найден"}, status=404)
+        if not acc.enabled:
+            return web.json_response({"ok": False, "error": "ящик выключен"}, status=409)
+        if worker is not None:
+            worker.reconnect(email)
+        elif kick:
+            kick()
+        return web.json_response({"ok": True})
+
+    # -- set a mailbox label (name) ----------------------------------------
+    async def set_label(request):
+        data = await _body(request)
+        email = str(data.get("email") or "").strip().lower()
+        label = str(data.get("label") or "").strip()[:80]
+        acc = storage.get_account(email)
+        if not acc or (acc.owner_id and acc.owner_id != admin_uid):
+            return web.json_response({"ok": False, "error": "ящик не найден"}, status=404)
+        storage.update_account(email, label=label)
+        return web.json_response({"ok": True, "label": label})
+
     # -- letters caught for ONE mailbox (metadata only) ---------------------
     async def emails_list(request):
         email = str(request.query.get("email") or "").strip().lower()
@@ -270,6 +296,8 @@ def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None, s
         web.post("/api/mailbox/filter", set_filter),
         web.post("/api/mailbox/enabled", set_enabled),
         web.post("/api/mailbox/remove", remove),
+        web.post("/api/mailbox/reconnect", reconnect),
+        web.post("/api/mailbox/label", set_label),
         web.get("/api/emails", emails_list),
         web.get("/api/email", email_body),
     ])

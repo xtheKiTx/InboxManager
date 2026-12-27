@@ -284,6 +284,16 @@ class MailWorker:
         """Re-scan the account list now (call after adding/removing/toggling boxes)."""
         self._kick.set()
 
+    def reconnect(self, email: str) -> None:
+        """Force an immediate fresh attempt for one mailbox: drop its current task
+        (killing any cooldown sleep inside it) so the supervisor restarts it at once.
+        Must be called on the event-loop thread (the API runs there)."""
+        t = self._tasks.pop(email, None)
+        if t:
+            t.cancel()
+        self.status.drop(email)   # сбросить старый статус — в UI станет «подключается»
+        self._kick.set()
+
     def stop(self) -> None:
         self._stop.set()
         self._kick.set()

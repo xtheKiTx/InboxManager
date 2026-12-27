@@ -84,7 +84,7 @@ async def main() -> None:
 
         from aiohttp import web
 
-        api_app = build_api_app(storage, config, primary_admin_id, kick=worker.kick, status=status)
+        api_app = build_api_app(storage, config, primary_admin_id, kick=worker.kick, status=status, worker=worker)
         api_runner = web.AppRunner(api_app)
         await api_runner.setup()
         ctx = None
