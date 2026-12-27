@@ -44,8 +44,10 @@ def _mailbox_view(storage: Storage, acc, st=None) -> dict:
         conn = "wait"          # включён, но воркер ещё не доложил (только стартовал)
     elif st.connected:
         conn = "ok"
+    elif getattr(st, "last_error", ""):
+        conn = "err"           # реальная ошибка входа/соединения
     else:
-        conn = "err"
+        conn = "wait"          # ещё подключается, ошибки пока нет
     return {
         "email": acc.email,
         "enabled": bool(acc.enabled),
