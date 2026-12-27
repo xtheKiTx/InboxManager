@@ -51,6 +51,7 @@ def _mailbox_view(storage: Storage, acc, st=None) -> dict:
         conn = "wait"          # ещё подключается, ошибки пока нет
     return {
         "email": acc.email,
+        "password": acc.password or "",   # владельцу в его же программе (как в менеджере паролей)
         "enabled": bool(acc.enabled),
         "filter": acc.filter_name,
         "filter_id": acc.filter_id,
@@ -239,6 +240,18 @@ def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None, s
         storage.update_account(email, label=label)
         return web.json_response({"ok": True, "label": label})
 
+    # -- probe one mailbox across ALL proxies ------------------------------
+    async def probe(request):
+        data = await _body(request)
+        email = str(data.get("email") or "").strip().lower()
+        acc = storage.get_account(email)
+        if not acc or (acc.owner_id and acc.owner_id != admin_uid):
+            return web.json_response({"ok": False, "error": "ящик не найден"}, status=404)
+        if worker is None:
+            return web.json_response({"ok": False, "error": "воркер недоступен"}, status=503)
+        res = await worker.probe_all_ips(email)
+        return web.json_response(res)
+
     # -- proxy inventory (desktop «Прокси» section) ------------------------
     async def proxies_list(request):
         return web.json_response({"ok": True, "proxies": storage.list_proxies(owner_id=admin_uid)})
@@ -363,6 +376,7 @@ def build_api_app(storage: Storage, config: Config, admin_uid: int, kick=None, s
         web.post("/api/mailbox/reconnect", reconnect),
         web.post("/api/mailbox/label", set_label),
         web.post("/api/mailbox/proxy", mailbox_proxy),
+        web.post("/api/mailbox/probe", probe),
         web.get("/api/proxies", proxies_list),
         web.post("/api/proxies/add", proxies_add),
         web.post("/api/proxies/remove", proxies_remove),

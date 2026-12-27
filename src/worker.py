@@ -464,6 +464,36 @@ class MailWorker:
                 return p, tried
         return None, tried
 
+    async def probe_all_ips(self, email: str) -> dict:
+        """Пробный вход этим ящиком через ВСЕ доступные IP сразу (direct + mailbox +
+        invalid + config), параллельно. Чтобы понять: ящик дохлый/пароль не тот
+        (нигде не вошло) или просто IP плохой (где-то вошло)."""
+        acc = self.storage.get_account(email)
+        if not acc:
+            return {"ok": False, "error": "ящик не найден"}
+        seen: set = set()
+        cands: list = []
+        if acc.imap_host in set(self.config.defaults.direct_hosts or []):
+            cands.append(None); seen.add(self._proxy_key(None))
+        for p in self._owner_pool(acc.owner_id, roles=("mailbox", "invalid")):
+            k = self._proxy_key(p)
+            if k not in seen:
+                seen.add(k); cands.append(p)
+        for p in self._proxy_pool():
+            if p and self._proxy_key(p) not in seen:
+                seen.add(self._proxy_key(p)); cands.append(p)
+        if not cands:
+            return {"ok": True, "any_ok": False, "results": [], "total": 0}
+
+        async def one(p):
+            ok = await self._to_thread(self._can_login, acc, p)
+            return {"ip": self._proxy_label(p), "ok": bool(ok)}
+
+        results = await asyncio.gather(*[one(p) for p in cands])
+        results.sort(key=lambda r: (not r["ok"], r["ip"]))
+        return {"ok": True, "any_ok": any(r["ok"] for r in results),
+                "results": results, "total": len(results)}
+
     def _use_proxy(self, email: str, proxy: dict | None, st: AccountStatus) -> None:
         """Record which IP this mailbox is on (for low-usage picking + the menu)."""
         self._proxy_use[email] = self._proxy_key(proxy)
